@@ -1,0 +1,11 @@
+# Where the ATOM tree at the repository root came from.
+#
+# The upstream checkout has its own history; this repository's history starts
+# with the import, so the commit below is the only durable record. hcu/scripts/
+# upstream.py reads this file when ATOM_ROOT is not set.
+project: ATOM (AiTer Optimized Model)
+repository: https://github.com/ROCm/ATOM
+commit: 0a313c5b7770d07eec91302d0eff091678b5ac3f
+version: v0.1.11-168
+imported: 2026-12-11
+license: MIT (see licenses/atom.LICENSE)
