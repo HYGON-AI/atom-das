@@ -1,0 +1,3077 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Adapted from
+# https://github.com/huggingface/transformers/blob/v4.28.0/src/transformers/models/llama/modeling_llama.py
+# Copyright 2023 The vLLM team.
+# Copyright 2023 DeepSeek-AI and the HuggingFace Inc. team. All rights reserved.
+#
+# This code is based on EleutherAI's GPT-NeoX library and the GPT-NeoX
+# and OPT implementations in this library. It has been modified from its
+# original forms to accommodate minor architectural differences compared
+# to GPT-NeoX and OPT used by the Meta AI team that trained the model.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Inference-only DeepseekV2/DeepseekV3 model."""
+
+import logging
+from typing import ClassVar
+
+import torch
+from aiter import (
+    QuantType,
+    dtypes,
+    fused_qk_rmsnorm,
+    gemm_a8w8_blockscale_bpreshuffle,
+    get_hip_quant,
+)
+from aiter.dist.communication_op import tensor_model_parallel_all_reduce
+from aiter.dist.parallel_state import (
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+)
+from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.ops.rmsnorm import qkv_a_rmsnorm_fp4, qkv_a_rmsnorm_fp4_supported
+from aiter.ops.triton.fused_fp8_quant import fused_reduce_rms_fp8_group_quant
+from aiter.ops.triton.fused_mxfp4_quant import (
+    fused_reduce_rms_mxfp4_quant,
+    fused_rms_mxfp4_quant,
+)
+from aiter.rotary_embedding import get_rope
+from torch import nn
+from transformers import PretrainedConfig
+
+from atom.config import Config, QuantizationConfig, get_current_atom_config
+from atom.distributed.pcp_utils import (
+    get_pcp_world_size,
+    pcp_allgather_rerange,
+    pcp_allgather_rerange_many,
+    pcp_is_enabled,
+    pcp_pad_dense,
+    pcp_pad_len,
+    pcp_round_robin_split,
+)
+
+# Side-effect import: registers `torch.ops.aiter.maybe_dual_stream_forward`,
+# shared with deepseek_v4. DeepseekV2MoE.forward dispatches via this op when
+# `_use_dual_stream` is True so torch.compile/Dynamo treats stream code as opaque.
+from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
+from atom.model_ops.activation import SiluAndMul
+from atom.model_ops.attention_mla import (
+    MLAModules,
+    is_rocm_aiter_fp4bmm_enabled,
+    qrep_tp_override,
+)
+from atom.model_ops.base_attention import Attention
+from atom.model_ops.embed_head import (
+    ParallelLMHead,
+    ReplicatedEmbedding,
+    VocabParallelEmbedding,
+)
+
+# Side-effect import: registers `torch.ops.aiter.sparse_attn_indexer`, the op
+# `Indexer.forward_impl` runs.
+from atom.model_ops.indexer import indexer_forward as _indexer_forward  # noqa: F401
+from atom.model_ops.indexer.layout import MFMA, PRESHUFFLE
+from atom.model_ops.indexer.schedule import skips_index_topk
+from atom.model_ops.layernorm import LayerNorm, RMSNorm
+from atom.model_ops.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    MergedReplicatedLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+    use_fp4_non_shuffle_triton_gemm,
+    use_mxfp4_preshuffle_triton_gemm,
+    use_triton_gemm,
+    uses_mxfp4_n32k4_scale,
+)
+from atom.model_ops.moe import FusedMoE
+from atom.model_ops.sparse_indexer_fp4 import (
+    assert_fp4_indexer_supported,
+    sparse_indexer_fp4_enabled,
+)
+from atom.model_ops.topK import is_rocm_aiter_fusion_shared_expert_enabled
+from atom.model_ops.utils import MXFP4_QUANT_BLOCK_SIZE, atom_parameter
+from atom.models.utils import (
+    IntermediateTensors,
+    PPMissingLayer,
+    is_neox_rope_style,
+    make_empty_intermediate_tensors_factory,
+    make_layers,
+    maybe_prefix,
+)
+from atom.plugin.vllm.attention.layer_sparse_mla import (
+    DeepseekV32IndexerCacheDecoratorForPluginMode,
+    IndexerDecoratorForPluginMode,
+)
+from atom.quant_spec import effective_layer_quant, should_skip_online_quant
+from atom.utils import envs
+from atom.utils.custom_register import direct_register_custom_op
+from atom.utils.decorators import mark_trace, support_torch_compile
+from atom.utils.forward_context import get_forward_context
+from atom.utils.region_graph import token_graph
+
+# from vllm.model_executor.layers.quantization.utils.fp8_utils import per_token_group_quant_fp8
+
+
+logger = logging.getLogger("atom")
+
+if use_triton_gemm():
+    try:
+        from aiter.ops.triton.gemm_a8w8_blockscale import (
+            gemm_a8w8_blockscale_preshuffle,
+        )
+        from aiter.ops.triton.gemm_a16w8_blockscale import (
+            gemm_a16w8_blockscale_preshuffle,
+        )
+        from aiter.ops.triton.gemm_a16wfp4 import gemm_a16wfp4_preshuffle
+        from aiter.ops.triton.gemm_afp4wfp4 import gemm_afp4wfp4_preshuffle
+    except ImportError as e:
+        logger.warning(
+            f"Triton GEMM kernels not available: {e}. Ensure AITER is up-to-date."
+        )
+        gemm_afp4wfp4_preshuffle = None
+        gemm_a16wfp4_preshuffle = None
+        gemm_a8w8_blockscale_preshuffle = None
+        gemm_a16w8_blockscale_preshuffle = None
+
+ENABLE_DS_QKNORM_QUANT_FUSION = envs.ATOM_ENABLE_DS_QKNORM_QUANT_FUSION
+ENABLE_DS_QKNORM_FUSION = envs.ATOM_ENABLE_DS_QKNORM_FUSION
+ENABLE_ALLREDUCE_RMSNORM_FUSION = envs.ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION
+ENABLE_DS_INPUT_RMSNORM_QUANT_FUSION = envs.ATOM_ENABLE_DS_INPUT_RMSNORM_QUANT_FUSION
+ENABLE_DS_INDEXER_QK_ROPE_CACHE_FUSION = (
+    envs.ATOM_ENABLE_DS_INDEXER_QK_ROPE_CACHE_FUSION
+)
+ENABLE_GLM_FUSED_INDEXER = envs.ATOM_ENABLE_GLM_FUSED_INDEXER
+_FP8_DTYPES = tuple(
+    dtype
+    for dtype in (
+        getattr(torch, "float8_e4m3fn", None),
+        getattr(torch, "float8_e4m3fnuz", None),
+    )
+    if dtype is not None
+)
+
+
+def _pcp_active() -> bool:
+    """True when Prefill Context Parallel must reshape the current forward.
+
+    PCP only reshapes the *sparse-MLA prefill* path (round-robin query split +
+    full-KV all-gather). It returns False and the code stays byte-for-byte
+    identical to the non-PCP path when any of these hold:
+      * pcp_size == 1;
+      * decode (PCP keeps decode on the full, already-cached KV);
+      * dummy/warmup runs (graphs are captured on the full token layout — this
+        matches the metadata builder, which gates its reindex on
+        `not batch.is_dummy_run`, so model split and metadata reindex stay in
+        lock-step);
+      * prefills the builder sent to dense MHA (`attn_metadata.run_sparse`
+        False): only the sparse indexer / sparse-attn path is PCP-wired.
+
+    Every PCP call site (model split/gather, indexer, MLA write, metadata
+    reindex) keys off the SAME batch-global condition so they agree within a
+    forward.
+    """
+    if not pcp_is_enabled():
+        return False
+    ctx = get_forward_context()
+    context = getattr(ctx, "context", None)
+    attn_metadata = getattr(ctx, "attn_metadata", None)
+    if context is None or attn_metadata is None:
+        return False
+    if not bool(context.is_prefill) or bool(getattr(context, "is_dummy_run", False)):
+        return False
+    return attn_metadata.run_sparse
+
+
+def _install_increment_version_pcp_shim() -> None:
+    """Make ``torch.autograd.graph.increment_version`` tolerate a torch bug that
+    only surfaces under PCP + torch.compile.
+
+    Under Prefill Context Parallel the sparse indexer must run through a
+    Dynamo-opaque custom op (``sparse_attn_indexer_pcp``) so its runtime
+    ``_pcp_active()`` branch is not baked to the warmup value. Inserting that op
+    reshapes the pre-attention piecewise submodule, and torch's *inference*
+    runtime wrapper (``keep_input_mutations=True``, hard-coded in
+    ``torch/_inductor/compile_fx.py``) then resolves that submodule's
+    ``mutated_graph_handled_indices_seen_by_autograd`` against a runtime arg list
+    that interleaves SymInt shape symbols. The mutated-input index lands on a
+    SymInt, so ``increment_version`` is handed a non-tensor:
+
+        RuntimeError: increment_version expects each element ... to be a tensor
+        IndexError:   list index out of range   (when the index is past the end)
+
+    The baseline (indexer inlined, no extra op) only dodges this by arg-layout
+    luck. Crucially the version counter is *autograd-only* metadata: in inference
+    (no backward) it is never read, and the real in-place mutation is applied by
+    the compiled kernel regardless of this bump. So it is safe to filter the
+    iterable to real tensors and swallow the out-of-range walk. This is a strict
+    no-op for every well-formed call (all-tensor iterables materialize to the
+    same list), so baseline / non-PCP compilation is byte-for-byte unaffected.
+    """
+    import torch.autograd.graph as _agraph
+
+    if getattr(_agraph.increment_version, "_pcp_shim", False):
+        return
+    _orig_increment_version = _agraph.increment_version
+
+    def increment_version(tensor):
+        if not isinstance(tensor, torch.Tensor):
+            safe = []
+            try:
+                for t in tensor:
+                    if isinstance(t, torch.Tensor):
+                        safe.append(t)
+            except IndexError:
+                # torch handed us `(args[i] for i in <bad indices>)`; stop at the
+                # first out-of-range index (autograd metadata only — see docstring).
+                pass
+            tensor = safe
+        return _orig_increment_version(tensor)
+
+    increment_version._pcp_shim = True
+    # runtime_wrappers.py calls this via attribute access on the module, so
+    # rebinding the module attribute is enough for it to pick up the shim.
+    _agraph.increment_version = increment_version
+
+
+_install_increment_version_pcp_shim()
+
+
+def _enable_non_triton_global_mxfp4_input_norm_quant(
+    config: PretrainedConfig,
+    quant_config: QuantizationConfig | None,
+    quant_dtype: torch.dtype | None,
+    is_mtp_block: bool,
+) -> bool:
+    if (
+        is_mtp_block
+        or quant_dtype != dtypes.fp4x2
+        or quant_config is None
+        or quant_config.quant_method != "quark"
+        or quant_config.quant_dtype != dtypes.fp4x2
+        or quant_config.layer_pattern_specs
+    ):
+        return False
+    architectures = set(getattr(config, "architectures", None) or [])
+    return bool(
+        architectures & {"DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM"}
+    ) or str(getattr(config, "model_type", "")).lower() in {
+        "deepseek_v2",
+        "deepseek_v3",
+        "deepseek_v32",
+        "deepseek_v4",
+    }
+
+
+def _supports_fused_indexer_kernel_config(config: PretrainedConfig) -> bool:
+    if not hasattr(config, "index_topk"):
+        return False
+    # GLM-5.2 (glm_moe_dsa) shares DeepSeek-V3.2's sparse-MLA indexer: same dims
+    # (index_head_dim=128, qk_rope_head_dim=64), same per_1x128 fp8 quant, and the
+    # indexer rope is always neox for both. The fused kernel path is therefore
+    # math-equivalent to the per-op path, so allow it here (gated by an env flag for
+    # easy rollback). This also enables the wk+weights_proj GEMM-merge for GLM — its
+    # checkpoint uses the standard indexer.wk / indexer.weights_proj tensor names
+    # (the "indexers_proj" alias only lives in the HF quant config), so the merge
+    # loads correctly; see _can_fuse_indexer_wk_weights_proj.
+    if (
+        getattr(config, "model_type", None) == "glm_moe_dsa"
+        and not ENABLE_GLM_FUSED_INDEXER
+    ):
+        return False
+    return (
+        getattr(config, "index_head_dim", None) == 128
+        and getattr(config, "qk_rope_head_dim", None) == 64
+    )
+
+
+def _moe_router_dtype(config: PretrainedConfig) -> torch.dtype | None:
+    """Dtype the MoE router must run in, or None to keep the model dtype.
+
+    None preserves the historical behaviour and is what every model that does
+    not ask for something else gets.
+
+    GLM's `noaux_tc` correction bias is ~256 values packed into [6.02, 8.11]
+    with a median spacing of 6e-6 between neighbours. bf16 carries 8 mantissa
+    bits, so its ULP up there is 1/64 -- four orders of magnitude coarser than
+    the spacing. Storing that tensor at the model dtype collapses 238 distinct
+    values onto 8 and discards almost all of the selection signal it exists to
+    carry. Every `glm_moe_dsa` checkpoint on disk ships it as fp32, and vLLM
+    forces fp32 routing for this model_type unconditionally -- including
+    GLM-5/5.1/5.2, whose configs predate `moe_router_dtype` and therefore
+    cannot ask for it. Match that, keyed on the same signal, so a model does
+    not silently depend on whether its config generation happened to carry
+    the key.
+
+    The gate output dtype is not separately useful -- rounding the logits to
+    bf16 barely moves the top-k -- but it is not independent either: aiter's
+    `biased_grouped_topk` dispatches on `gating_output.dtype()` and then
+    reinterpret_casts `correction_bias` to that same `scalar_t`. The two must
+    agree or the kernel reads the bias buffer at the wrong width, so this one
+    dtype governs both.
+    """
+    # The MTP draft must match the target or speculation degrades: its config
+    # has `model_type` rewritten to "deepseek_mtp" by
+    # `SpeculativeConfig._MTP_TYPE_MAP` while keeping the GLM-only
+    # `index_share_for_mtp_iteration` marker, so a model_type test alone leaves
+    # the draft router in bf16 while the target runs fp32. The two then select
+    # different experts and the acceptance rate drops -- a throughput
+    # regression that leaves task accuracy intact and is correspondingly hard
+    # to attribute later. Same either/or the sibling predicates in this file
+    # use for exactly this reason.
+    if getattr(config, "model_type", None) == "glm_moe_dsa" or bool(
+        getattr(config, "index_share_for_mtp_iteration", False)
+    ):
+        return torch.float32
+    if getattr(config, "moe_router_dtype", None) == "float32":
+        return torch.float32
+    return None
+
+
+def _can_fuse_indexer_wk_weights_proj(
+    config: PretrainedConfig,
+    quant_config: QuantizationConfig | None,
+    indexer_prefixes: list[str],
+) -> bool:
+    if not ENABLE_DS_INDEXER_QK_ROPE_CACHE_FUSION:
+        return False
+    if not _supports_fused_indexer_kernel_config(config):
+        return False
+    # GLM-5.2 (glm_moe_dsa) reuses the same indexer weight layout as DeepSeek-V3.2:
+    # separate indexer.wk (fp8 block-scale) + indexer.weights_proj (bf16). The
+    # "indexers_proj" name only appears in the HF quant config's modules_to_not_convert
+    # list (remapped via quant_exclude_name_mapping); the actual checkpoint tensors use
+    # the standard indexer.wk / indexer.weights_proj paths, which is exactly what the
+    # packed_modules_mapping merge and IndexerWkWeightsProjLinear's fp8-wk load expect.
+    # So GLM takes the same wk+weights_proj GEMM-merge path as V3.2 below.
+    if quant_config is None:
+        return True
+
+    for indexer_prefix in indexer_prefixes:
+        wk_quant_config = quant_config.get_layer_quant_config(f"{indexer_prefix}.wk")
+        if (
+            wk_quant_config.quant_type != QuantType.No
+            and wk_quant_config.quant_dtype != dtypes.fp8
+        ):
+            return False
+    return True
+
+
+def _fold_indexer_projection(
+    config: PretrainedConfig,
+    quant_config: QuantizationConfig | None,
+    model_prefix: str,
+) -> bool:
+    """Whether every layer's own indexer packs its wk / weights_proj into the
+    layer's fused_qkv_a_proj (``FusedIndexerProjection``). One answer for the
+    model: the checkpoint names map once (``packed_modules_mapping``)."""
+    if getattr(config, "q_lora_rank", None) is None or not hasattr(
+        config, "index_topk"
+    ):
+        return False
+    if pcp_is_enabled():
+        return False
+    attns = (
+        f"{model_prefix}.layers.{i}.self_attn" for i in range(config.num_hidden_layers)
+    )
+    return all(
+        indexer_projection_fusable(quant_config, attn)
+        for attn in attns
+        if not _indexer_weights_shared(config, attn)
+    )
+
+
+def _extract_layer_index_from_prefix(prefix: str) -> int:
+    for part in reversed(prefix.split(".")):
+        if part.isdigit():
+            return int(part)
+    return 0
+
+
+def _indexer_weights_shared(config: PretrainedConfig, prefix: str) -> bool:
+    """GLM-5.2 IndexShare: "shared" layers carry no indexer weights (they reuse
+    the prior "full" layer), so don't build params for them. DeepSeek: per-layer."""
+    indexer_types = getattr(config, "indexer_types", None)
+    if indexer_types is None:
+        return False
+    layer_id = _extract_layer_index_from_prefix(prefix)
+    return 0 <= layer_id < len(indexer_types) and indexer_types[layer_id] == "shared"
+
+
+def _fuse_rmsnorm_fp4_quant_fake(
+    x1: torch.Tensor,
+    x1_weight: torch.Tensor,
+    x1_epsilon: float,
+    x2: torch.Tensor | None = None,
+    x2_weight: torch.Tensor | None = None,
+    x2_epsilon: float | None = None,
+    res1: torch.Tensor | None = None,
+    shuffle: bool = True,
+    scale_shuffle_padding: bool = True,
+    output_unquantized_inp1: bool = False,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    m, n1 = x1.shape
+    n2 = x2.shape[1] if x2 is not None else 0
+
+    out1_quantized = torch.empty((m, n1 // 2), dtype=torch.uint8, device=x1.device)
+
+    scale_n_valid = (n1 + MXFP4_QUANT_BLOCK_SIZE - 1) // MXFP4_QUANT_BLOCK_SIZE
+
+    if scale_shuffle_padding:
+        scale_m = ((m + 255) // 256) * 256
+        scale_n = ((scale_n_valid + 7) // 8) * 8
+    else:
+        scale_m = m
+        scale_n = scale_n_valid
+
+    out1_bs = torch.empty((scale_m, scale_n), dtype=torch.uint8, device=x1.device)
+
+    out2 = None
+    if x2 is not None:
+        out2 = torch.empty((m, n2), dtype=x1.dtype, device=x1.device)
+
+    out_res1 = None
+    if res1 is not None:
+        out_res1 = torch.empty((m, n1), dtype=x1.dtype, device=x1.device)
+
+    out1_unquantized = None
+    return out1_quantized, out1_bs, out1_unquantized, out2, out_res1
+
+
+def _mxfp4_activation_quant_layout(num_tokens: int) -> tuple[bool, bool]:
+    if use_fp4_non_shuffle_triton_gemm():
+        return False, False
+    if use_mxfp4_preshuffle_triton_gemm(dtypes.fp4x2):
+        should_shuffle = num_tokens >= MXFP4_QUANT_BLOCK_SIZE
+        return should_shuffle, should_shuffle
+    return True, True
+
+
+def _fused_rms_fp8_quant_fake(
+    x1: torch.Tensor,
+    x1_weight: torch.Tensor,
+    x1_epsilon: float,
+    x2: torch.Tensor | None = None,
+    x2_weight: torch.Tensor | None = None,
+    x2_epsilon: float | None = None,
+    res1: torch.Tensor | None = None,
+    dtype_quant: torch.dtype = dtypes.fp8,
+    group_size: int = 128,
+    quant_type: int | None = None,
+    output_unquantized_inp1: bool = False,
+    transpose_scale: bool = False,
+    e8m0_scale: bool = False,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    m, n1 = x1.shape
+    no_quant = quant_type is None or quant_type == QuantType.No.value
+    if not no_quant:
+        out1_quantized = torch.empty((m, n1), dtype=dtype_quant, device=x1.device)
+    else:
+        out1_quantized = torch.empty_like(x1)
+    if no_quant:
+        out1_bs = None
+    elif quant_type == QuantType.per_Token.value:
+        out1_bs = torch.empty((m, 1), dtype=torch.float32, device=x1.device)
+    else:
+        num_bs_cols = (n1 + group_size - 1) // group_size
+        out1_bs = torch.empty(
+            (m, num_bs_cols),
+            dtype=dtypes.fp8_e8m0 if e8m0_scale else torch.float32,
+            device=x1.device,
+        )
+    out1_unquantized = torch.empty_like(x1) if output_unquantized_inp1 else None
+    out2 = None
+    if x2 is not None:
+        _, n2 = x2.shape
+        out2 = torch.empty((m, n2), dtype=x1.dtype, device=x1.device)
+    out_res1 = None
+    if res1 is not None:
+        out_res1 = torch.empty((m, n1), dtype=x1.dtype, device=x1.device)
+    return out1_quantized, out1_bs, out1_unquantized, out2, out_res1
+
+
+@torch_compile_guard(gen_fake=_fuse_rmsnorm_fp4_quant_fake)
+def _fuse_rmsnorm_fp4_quant(
+    x1: torch.Tensor,
+    x1_weight: torch.Tensor,
+    x1_epsilon: float,
+    x2: torch.Tensor | None = None,
+    x2_weight: torch.Tensor | None = None,
+    x2_epsilon: float | None = None,
+    res1: torch.Tensor | None = None,
+    shuffle: bool = True,
+    scale_shuffle_padding: bool = True,
+    output_unquantized_inp1: bool = False,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    (out1_quantized, out1_bs), _out1_unquantized, out2, out_res1 = (
+        fused_rms_mxfp4_quant(
+            x1=x1,
+            x1_weight=x1_weight,
+            x1_epsilon=x1_epsilon,
+            x2=x2,
+            x2_weight=x2_weight,
+            x2_epsilon=0.0 if x2_epsilon is None else x2_epsilon,
+            res1=res1,
+            shuffle=shuffle,
+            scale_shuffle_padding=scale_shuffle_padding,
+            output_unquantized_inp1=output_unquantized_inp1,
+        )
+    )
+
+    out1_unquantized = None
+    return out1_quantized, out1_bs, out1_unquantized, out2, out_res1
+
+
+# Its outputs are fresh tensors: as a mutating op, Inductor could not remove the
+# auto_functionalized_v2 around it once it returns an E8M0 scale.
+@torch_compile_guard(gen_fake=_fused_rms_fp8_quant_fake, mutates_args=[])
+def _fused_rms_fp8_quant(
+    x1: torch.Tensor,
+    x1_weight: torch.Tensor,
+    x1_epsilon: float,
+    x2: torch.Tensor | None = None,
+    x2_weight: torch.Tensor | None = None,
+    x2_epsilon: float | None = None,
+    res1: torch.Tensor | None = None,
+    dtype_quant: torch.dtype = dtypes.fp8,
+    group_size: int = 128,
+    quant_type: int | None = None,
+    output_unquantized_inp1: bool = False,
+    transpose_scale: bool = False,
+    e8m0_scale: bool = False,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    out1_quantized, out1_bs, out1_unquantized, out2, out_res1 = (
+        _fused_rms_fp8_quant_fake(
+            x1,
+            x1_weight,
+            x1_epsilon,
+            x2,
+            x2_weight,
+            x2_epsilon,
+            res1,
+            dtype_quant,
+            group_size,
+            quant_type,
+            output_unquantized_inp1,
+            transpose_scale,
+            e8m0_scale,
+        )
+    )
+
+    if quant_type is None:
+        quant_type = QuantType.No
+    else:
+        quant_type = QuantType(quant_type)
+
+    fused_qk_rmsnorm(
+        q_out_quantized=out1_quantized,
+        q_out_scale=out1_bs,
+        q=x1,
+        q_weight=x1_weight,
+        q_epsilon=x1_epsilon,
+        q_out_unquantized=out1_unquantized,
+        k_out=out2,
+        q_res_out=out_res1,
+        k=x2,
+        k_weight=x2_weight,
+        k_epsilon=x2_epsilon,
+        q_residual=res1,
+        quant_type=quant_type,
+        group_size=group_size,
+        transpose_scale=transpose_scale,
+    )
+    return out1_quantized, out1_bs, out1_unquantized, out2, out_res1
+
+
+def _qkv_a_rmsnorm_fp4_fake(
+    q_c: torch.Tensor,
+    q_weight: torch.Tensor,
+    q_eps: float,
+    kv_c: torch.Tensor,
+    kv_weight: torch.Tensor,
+    kv_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, qn = q_c.shape
+    dev = q_c.device
+    return (
+        torch.empty((m, qn // 2), dtype=torch.uint8, device=dev),
+        torch.empty(((m + 31) // 32, qn // 128, 32, 4), dtype=torch.uint8, device=dev),
+        torch.empty((m, kv_c.shape[-1]), dtype=kv_c.dtype, device=dev),
+    )
+
+
+@torch_compile_guard(gen_fake=_qkv_a_rmsnorm_fp4_fake, mutates_args=[])
+def _qkv_a_rmsnorm_fp4(
+    q_c: torch.Tensor,
+    q_weight: torch.Tensor,
+    q_eps: float,
+    kv_c: torch.Tensor,
+    kv_weight: torch.Tensor,
+    kv_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """q_a RMSNorm + MXFP4 quant (32x4 scale tiles for gemm_a4w4) and kv_a RMSNorm."""
+    q, q_scale, kv = _qkv_a_rmsnorm_fp4_fake(
+        q_c, q_weight, q_eps, kv_c, kv_weight, kv_eps
+    )
+    qkv_a_rmsnorm_fp4(q, q_scale, kv, q_c, kv_c, q_weight, kv_weight, q_eps, kv_eps)
+    return q, q_scale, kv
+
+
+def _qkv_a_norm_fp4_supported(attn: nn.Module) -> bool:
+    # The fused Q/K-norm kernels ignore ATOM_USE_MODEL_SENSITIVE_RMSNORM; with it
+    # set, keep main's fused route unchanged.
+    return (
+        not envs.ATOM_USE_MODEL_SENSITIVE_RMSNORM
+        and attn.q_lora_rank is not None
+        and attn.indexer is None
+        and qkv_a_rmsnorm_fp4_supported(attn.q_lora_rank, attn.kv_lora_rank)
+    )
+
+
+@mark_trace(prefix="rmsnorm_quant", torch_compile=True)
+def _fuse_rmsnorm_quant(
+    x1: torch.Tensor,
+    x1_weight: torch.Tensor,
+    x1_epsilon: float,
+    x2: torch.Tensor | None = None,
+    x2_weight: torch.Tensor | None = None,
+    x2_epsilon: float | None = None,
+    res1: torch.Tensor | None = None,
+    dtype_quant: torch.dtype = dtypes.fp8,
+    shuffle: bool = True,
+    scale_shuffle_padding: bool = False,
+    group_size: int = 128,
+    quant_type: int | None = None,
+    output_unquantized_inp1: bool = False,
+    transpose_scale: bool = False,
+    e8m0_scale: bool = False,
+):
+    if dtype_quant == dtypes.fp4x2:
+        out1_quantized, out1_bs, out1_unquantized, out2, out_res1 = (
+            _fuse_rmsnorm_fp4_quant(
+                x1,
+                x1_weight,
+                x1_epsilon,
+                x2,
+                x2_weight,
+                x2_epsilon,
+                res1,
+                shuffle,
+                scale_shuffle_padding,
+                output_unquantized_inp1,
+            )
+        )
+    elif dtype_quant == dtypes.fp8 or dtype_quant == torch.bfloat16:
+        out1_quantized, out1_bs, out1_unquantized, out2, out_res1 = (
+            _fused_rms_fp8_quant(
+                x1,
+                x1_weight,
+                x1_epsilon,
+                x2,
+                x2_weight,
+                x2_epsilon,
+                res1,
+                dtype_quant=dtype_quant,
+                group_size=group_size,
+                quant_type=quant_type,
+                output_unquantized_inp1=output_unquantized_inp1,
+                transpose_scale=transpose_scale,
+                e8m0_scale=e8m0_scale,
+            )
+        )
+    else:
+        raise ValueError(
+            f"No fused rmsnorm quant kernel availble for quant dtype: {dtype_quant}."
+        )
+    return (out1_quantized, out1_bs), out1_unquantized, out2, out_res1
+
+
+def _fuse_qkv_a_proj_reduce_rmsnorm_quant_fp4_fake(
+    hidden_states_quant: torch.Tensor,
+    weight_qkv_a_proj: torch.Tensor,
+    weight_scale_qkv_a_proj: torch.Tensor,
+    q_a_layernorm_weight: torch.Tensor,
+    q_a_layernorm_variance_epsilon: float,
+    kv_a_layernorm_weight: torch.Tensor,
+    kv_a_layernorm_variance_epsilon: float,
+    q_lora_rank: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    hidden_states_quant_scale: torch.Tensor | None = None,
+    shuffle: bool | None = True,
+    scale_shuffle_padding: bool | None = True,
+    output_unquantized_inp1: bool | None = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    M = hidden_states_quant.shape[0]
+    device = hidden_states_quant.device
+    q_c = torch.empty((M, q_lora_rank // 2), dtype=torch.uint8, device=device)
+    scale_n_valid = (q_lora_rank + MXFP4_QUANT_BLOCK_SIZE - 1) // MXFP4_QUANT_BLOCK_SIZE
+    if scale_shuffle_padding:
+        scale_m = ((M + 255) // 256) * 256
+        scale_n = ((scale_n_valid + 7) // 8) * 8
+    else:
+        scale_m = M
+        scale_n = scale_n_valid
+    q_c_scale = torch.empty((scale_m, scale_n), dtype=torch.uint8, device=device)
+    kv_c_normed = torch.empty((M, kv_lora_rank), dtype=torch.bfloat16, device=device)
+    k_pe = torch.empty(
+        (M, q_lora_rank + kv_lora_rank + qk_rope_head_dim),
+        dtype=torch.bfloat16,
+        device=device,
+    )[..., :qk_rope_head_dim]
+    return q_c, q_c_scale, kv_c_normed, k_pe
+
+
+def _fuse_qkv_a_proj_reduce_rmsnorm_quant_fp8_fake(
+    hidden_states_quant: torch.Tensor,
+    weight_qkv_a_proj: torch.Tensor,
+    weight_scale_qkv_a_proj: torch.Tensor,
+    q_a_layernorm_weight: torch.Tensor,
+    q_a_layernorm_variance_epsilon: float,
+    kv_a_layernorm_weight: torch.Tensor,
+    kv_a_layernorm_variance_epsilon: float,
+    q_lora_rank: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    hidden_states_quant_scale: torch.Tensor | None = None,
+    output_unquantized_inp1: bool | None = False,
+    transpose_scale: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    M = hidden_states_quant.shape[0]
+    FP8_QUANT_BLOCK_SIZE = 128
+    device = hidden_states_quant.device
+    q_c = torch.empty((M, q_lora_rank), dtype=dtypes.fp8, device=device)
+    scale_n = (q_lora_rank + FP8_QUANT_BLOCK_SIZE - 1) // FP8_QUANT_BLOCK_SIZE
+    q_c_scale = torch.empty((M, scale_n), dtype=dtypes.fp8, device=device)
+    kv_c_normed = torch.empty((M, kv_lora_rank), dtype=torch.bfloat16, device=device)
+    k_pe = torch.empty(
+        (M, q_lora_rank + kv_lora_rank + qk_rope_head_dim),
+        dtype=torch.bfloat16,
+        device=device,
+    )[..., :qk_rope_head_dim]
+    return q_c, q_c_scale, kv_c_normed, k_pe
+
+
+@torch_compile_guard(
+    gen_fake=_fuse_qkv_a_proj_reduce_rmsnorm_quant_fp4_fake, mutates_args=[]
+)
+def _fuse_qkv_a_proj_reduce_rmsnorm_quant_fp4(
+    hidden_states_quant: torch.Tensor,
+    weight_qkv_a_proj: torch.Tensor,
+    weight_scale_qkv_a_proj: torch.Tensor,
+    q_a_layernorm_weight: torch.Tensor,
+    q_a_layernorm_variance_epsilon: float,
+    kv_a_layernorm_weight: torch.Tensor,
+    kv_a_layernorm_variance_epsilon: float,
+    q_lora_rank: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    hidden_states_quant_scale: torch.Tensor | None = None,
+    shuffle: bool | None = True,
+    scale_shuffle_padding: bool | None = True,
+    output_unquantized_inp1: bool | None = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    M = hidden_states_quant.shape[0]
+
+    if hidden_states_quant_scale is None:
+        if M <= MXFP4_QUANT_BLOCK_SIZE:
+            qkv_lora = gemm_a16wfp4_preshuffle(
+                hidden_states_quant,
+                weight_qkv_a_proj.view(torch.uint8).view(
+                    weight_qkv_a_proj.shape[0] // 16, -1
+                ),
+                weight_scale_qkv_a_proj.view(torch.uint8).view(
+                    weight_scale_qkv_a_proj.shape[0] // MXFP4_QUANT_BLOCK_SIZE, -1
+                ),
+                prequant=True,
+                skip_reduce=True,
+            )
+        else:
+            quant_func = get_hip_quant(QuantType.per_1x32)
+            x, x_scale = quant_func(
+                hidden_states_quant,
+                quant_dtype=dtypes.fp4x2,
+                shuffle=(M >= MXFP4_QUANT_BLOCK_SIZE),
+            )
+
+            if M >= MXFP4_QUANT_BLOCK_SIZE:
+                x_scale = x_scale.view(torch.uint8).view(
+                    x_scale.shape[0] // MXFP4_QUANT_BLOCK_SIZE, -1
+                )
+            else:
+                x_scale = x_scale[:M, ...].view(torch.uint8)
+
+            qkv_lora = gemm_afp4wfp4_preshuffle(
+                x.view(torch.uint8),
+                weight_qkv_a_proj.view(torch.uint8).view(
+                    weight_qkv_a_proj.shape[0] // 16, -1
+                ),
+                x_scale,
+                weight_scale_qkv_a_proj.view(torch.uint8).view(
+                    weight_scale_qkv_a_proj.shape[0] // MXFP4_QUANT_BLOCK_SIZE, -1
+                ),
+                skip_reduce=True,
+            )
+    else:
+        if M >= MXFP4_QUANT_BLOCK_SIZE:
+            hidden_states_quant_scale = hidden_states_quant_scale.view(
+                torch.uint8
+            ).view(hidden_states_quant_scale.shape[0] // MXFP4_QUANT_BLOCK_SIZE, -1)
+        else:
+            hidden_states_quant_scale = hidden_states_quant_scale[:M, ...].view(
+                torch.uint8
+            )
+
+        qkv_lora = gemm_afp4wfp4_preshuffle(
+            hidden_states_quant.view(torch.uint8),
+            weight_qkv_a_proj.view(torch.uint8).view(
+                weight_qkv_a_proj.shape[0] // 16, -1
+            ),
+            hidden_states_quant_scale,
+            weight_scale_qkv_a_proj.view(torch.uint8).view(
+                weight_scale_qkv_a_proj.shape[0] // MXFP4_QUANT_BLOCK_SIZE, -1
+            ),
+            skip_reduce=True,
+        )
+
+    q_c, kv_c, k_pe = torch.split(
+        qkv_lora,
+        [q_lora_rank, kv_lora_rank, qk_rope_head_dim],
+        dim=-1,
+    )
+
+    shuffle_bool = shuffle and (M >= MXFP4_QUANT_BLOCK_SIZE)
+
+    k_pe_reduced = None
+    k_pe_reduced_out = None
+    if k_pe.dim() == 3:
+        device = hidden_states_quant.device
+        k_pe_reduced = k_pe
+        k_pe_reduced_out = torch.empty(
+            (M, q_lora_rank + kv_lora_rank + qk_rope_head_dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )[..., :qk_rope_head_dim]
+    (q_c, q_c_scale), _, kv_c_normed, _, k_pe_reduced_out = (
+        fused_reduce_rms_mxfp4_quant(
+            q_c,
+            q_a_layernorm_weight,
+            q_a_layernorm_variance_epsilon,
+            kv_c,
+            kv_a_layernorm_weight,
+            kv_a_layernorm_variance_epsilon,
+            k_pe_reduced,
+            res1=None,
+            shuffle=shuffle_bool,
+            scale_shuffle_padding=scale_shuffle_padding,
+            output_unquantized_inp1=output_unquantized_inp1,
+            dtype=torch.bfloat16,
+            out3=k_pe_reduced_out,
+        )
+    )
+
+    if k_pe_reduced_out is not None:
+        k_pe = k_pe_reduced_out
+    return q_c, q_c_scale, kv_c_normed, k_pe
+
+
+@mark_trace(prefix="qkv_a_proj_reduce_rmsnorm", torch_compile=True)
+@torch_compile_guard(
+    gen_fake=_fuse_qkv_a_proj_reduce_rmsnorm_quant_fp8_fake, mutates_args=[]
+)
+def _fuse_qkv_a_proj_reduce_rmsnorm_quant_fp8(
+    hidden_states_quant: torch.Tensor,
+    weight_qkv_a_proj: torch.Tensor,
+    weight_scale_qkv_a_proj: torch.Tensor,
+    q_a_layernorm_weight: torch.Tensor,
+    q_a_layernorm_variance_epsilon: float,
+    kv_a_layernorm_weight: torch.Tensor,
+    kv_a_layernorm_variance_epsilon: float,
+    q_lora_rank: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    hidden_states_quant_scale: torch.Tensor | None = None,
+    output_unquantized_inp1: bool | None = False,
+    transpose_scale: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    M = hidden_states_quant.shape[0]
+
+    # NOTE: this fused path always calls aiter's *preshuffle* blockscale GEMMs,
+    # which require a 16x16-shuffled weight. fused_qkv_a_proj is flagged with
+    # needs_preshuffled_weight=True so the loader shuffles it once even under the
+    # non-preshuffle path (ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE=0) -- see
+    # LinearBase.process_weights_after_loading.
+
+    if hidden_states_quant_scale is None:
+        if M <= 32:
+            qkv_lora = gemm_a16w8_blockscale_preshuffle(
+                hidden_states_quant,
+                weight_qkv_a_proj.view(weight_qkv_a_proj.shape[0] // 16, -1),
+                weight_scale_qkv_a_proj,
+                prequant=False,
+                skip_reduce=True,
+            )
+        else:
+            quant_func = get_hip_quant(QuantType.per_1x128)
+            x, x_scale = quant_func(
+                hidden_states_quant,
+                quant_dtype=dtypes.fp8,
+                transpose_scale=transpose_scale,
+            )
+            if M <= 128:
+                qkv_lora = gemm_a8w8_blockscale_preshuffle(
+                    x,
+                    weight_qkv_a_proj.view(weight_qkv_a_proj.shape[0] // 16, -1),
+                    x_scale,
+                    weight_scale_qkv_a_proj,
+                    skip_reduce=True,
+                )
+            else:
+                qkv_lora = gemm_a8w8_blockscale_bpreshuffle(
+                    x,
+                    weight_qkv_a_proj,
+                    x_scale,
+                    weight_scale_qkv_a_proj,
+                    torch.bfloat16,
+                )
+    else:
+        if M <= 128:
+            qkv_lora = gemm_a8w8_blockscale_preshuffle(
+                hidden_states_quant,
+                weight_qkv_a_proj.view(weight_qkv_a_proj.shape[0] // 16, -1),
+                hidden_states_quant_scale,
+                weight_scale_qkv_a_proj,
+                skip_reduce=True,
+            )
+        else:
+            qkv_lora = gemm_a8w8_blockscale_bpreshuffle(
+                hidden_states_quant,
+                weight_qkv_a_proj,
+                hidden_states_quant_scale,
+                weight_scale_qkv_a_proj,
+                torch.bfloat16,
+            )
+
+    q_c, kv_c, k_pe = torch.split(
+        qkv_lora,
+        [q_lora_rank, kv_lora_rank, qk_rope_head_dim],
+        dim=-1,
+    )
+
+    k_pe_reduced = None
+    k_pe_reduced_out = None
+    if k_pe.dim() == 3:
+        device = hidden_states_quant.device
+        k_pe_reduced = k_pe
+        k_pe_reduced_out = torch.empty(
+            (M, q_lora_rank + kv_lora_rank + qk_rope_head_dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )[..., :qk_rope_head_dim]
+    (q_c, q_c_scale), _, kv_c_normed, _, k_pe_reduced_out = (
+        fused_reduce_rms_fp8_group_quant(
+            q_c,
+            q_a_layernorm_weight,
+            q_a_layernorm_variance_epsilon,
+            kv_c,
+            kv_a_layernorm_weight,
+            kv_a_layernorm_variance_epsilon,
+            k_pe_reduced,
+            res1=None,
+            output_unquantized_inp1=output_unquantized_inp1,
+            dtype=torch.bfloat16,
+            out3=k_pe_reduced_out,
+            transpose_scale=transpose_scale,
+        )
+    )
+
+    if k_pe_reduced_out is not None:
+        k_pe = k_pe_reduced_out
+
+    return q_c, q_c_scale, kv_c_normed, k_pe
+
+
+def _fuse_qkv_a_proj_reduce_rmsnorm_quant(
+    hidden_states_quant: torch.Tensor,
+    weight_qkv_a_proj: torch.Tensor,
+    weight_scale_qkv_a_proj: torch.Tensor,
+    q_a_layernorm_weight: torch.Tensor,
+    q_a_layernorm_variance_epsilon: float,
+    kv_a_layernorm_weight: torch.Tensor,
+    kv_a_layernorm_variance_epsilon: float,
+    q_lora_rank: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    dtype_quant=dtypes.fp8,
+    hidden_states_quant_scale: torch.Tensor | None = None,
+    shuffle: bool | None = False,
+    scale_shuffle_padding: bool | None = False,
+    group_size: int | None = 128,
+    output_unquantized_inp1: bool | None = False,
+    transpose_scale: bool | None = False,
+):
+    if dtype_quant == dtypes.fp4x2:
+        q_c, q_c_scale, kv_c_normed, k_pe = _fuse_qkv_a_proj_reduce_rmsnorm_quant_fp4(
+            hidden_states_quant,
+            weight_qkv_a_proj,
+            weight_scale_qkv_a_proj,
+            q_a_layernorm_weight,
+            q_a_layernorm_variance_epsilon,
+            kv_a_layernorm_weight,
+            kv_a_layernorm_variance_epsilon,
+            q_lora_rank,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            hidden_states_quant_scale,
+            shuffle,
+            scale_shuffle_padding,
+            output_unquantized_inp1,
+        )
+    elif dtype_quant == dtypes.fp8:
+        q_c, q_c_scale, kv_c_normed, k_pe = _fuse_qkv_a_proj_reduce_rmsnorm_quant_fp8(
+            hidden_states_quant,
+            weight_qkv_a_proj,
+            weight_scale_qkv_a_proj,
+            q_a_layernorm_weight,
+            q_a_layernorm_variance_epsilon,
+            kv_a_layernorm_weight,
+            kv_a_layernorm_variance_epsilon,
+            q_lora_rank,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            hidden_states_quant_scale,
+            output_unquantized_inp1,
+            transpose_scale,
+        )
+    else:
+        raise ValueError(
+            f"No fused rmsnorm quant kernel availble for quant dtype: {dtype_quant}."
+        )
+
+    # logger.info(f"{q_c.shape=}, {q_c_scale.shape=}, {kv_c_normed.shape=}, {k_pe.shape=}, {q_c.stride()=}, {q_c_scale.stride()=}, {kv_c_normed.stride()=}, {k_pe.stride()=}")
+    return q_c, q_c_scale, kv_c_normed, k_pe
+
+
+class DeepseekV2MLP(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        hidden_act: str,
+        quant_config: QuantizationConfig | None = None,
+        reduce_results: bool = True,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        self.gate_up_proj = MergedColumnParallelLinear(
+            hidden_size,
+            [intermediate_size] * 2,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.gate_up_proj",
+        )
+        self.down_proj = RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            reduce_results=reduce_results,
+            prefix=f"{prefix}.down_proj",
+        )
+        if hidden_act != "silu":
+            raise ValueError(
+                f"Unsupported activation: {hidden_act}. Only silu is supported for now."
+            )
+        self.act_fn = SiluAndMul()
+
+    def forward(self, x):
+        gate_up = self.gate_up_proj(x)
+        x = self.act_fn(gate_up)
+        x = self.down_proj(x)
+        return x
+
+
+class DeepseekV2MoE(nn.Module):
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        quant_config: QuantizationConfig | None = None,
+        reduce_results: bool = True,
+        prefix: str = "",
+        alt_stream: torch.cuda.Stream | None = None,
+        layer_id: int | None = None,
+    ):
+        super().__init__()
+        self.layer_id = layer_id
+        self.tp_size = get_tensor_model_parallel_world_size()
+        self.routed_scaling_factor = config.routed_scaling_factor
+        self.n_shared_experts = config.n_shared_experts
+        self.reduce_results = reduce_results
+
+        if config.hidden_act != "silu":
+            raise ValueError(
+                f"Unsupported activation: {config.hidden_act}. "
+                "Only silu is supported for now."
+            )
+
+        # None here means "model dtype", i.e. `torch.empty` and `gate()` behave
+        # exactly as they did before this was introduced.
+        self.router_dtype = _moe_router_dtype(config)
+
+        self.gate = ReplicatedLinear(
+            config.hidden_size,
+            config.n_routed_experts,
+            bias=False,
+            # MoE gate normally remains unquantized, but may not declare as ignore layers in quantization_config
+            quant_config=None,
+            prefix=f"{prefix}.gate",
+        )
+        if config.topk_method == "noaux_tc":
+            # The dtype has to be right HERE, at parameter creation: the loader
+            # casts the checkpoint tensor into whatever this holds, so an fp32
+            # bias landing in a bf16 parameter is rounded once, on load, and
+            # every later `.to(torch.float32)` in the MoE backends widens a
+            # number whose low bits are already gone.
+            self.gate.e_score_correction_bias = atom_parameter(
+                torch.empty(config.n_routed_experts, dtype=self.router_dtype)
+            )
+        else:
+            self.gate.e_score_correction_bias = None
+
+        self.experts = FusedMoE(
+            num_experts=config.n_routed_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            # EPLB indexes its per-layer tables by the checkpoint layer index.
+            layer_id=layer_id,
+            reduce_results=False,
+            renormalize=config.norm_topk_prob,
+            quant_config=quant_config,
+            use_grouped_topk=True,
+            num_expert_group=config.n_group,
+            topk_group=config.topk_group,
+            prefix=f"{prefix}.experts",
+            scoring_func=config.scoring_func,
+            e_score_correction_bias=self.gate.e_score_correction_bias,
+            config=config,
+        )
+
+        # Dual-stream support: parallelize shared expert and routed expert
+        # computation using a separate CUDA stream. Registered as a custom op
+        # (dual_stream_moe_forward) so it is opaque to torch.compile/Dynamo.
+        self._use_dual_stream = False
+        self._dual_stream_token_threshold = envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD
+        self._dual_stream_decode_token_threshold = self._dual_stream_token_threshold
+        self.alt_stream = alt_stream
+        self.prefix = prefix
+        self.is_rocm_aiter_fusion_shared_expert_enabled = (
+            is_rocm_aiter_fusion_shared_expert_enabled(
+                shared_expert_prefix=f"{prefix}.shared_experts",
+                routed_expert_prefix=f"{prefix}.experts",
+            )
+        )
+
+        if (
+            config.n_shared_experts is not None
+            and not self.is_rocm_aiter_fusion_shared_expert_enabled
+        ):
+            tbo_active = get_current_atom_config().enable_tbo
+            if (
+                envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD > 0
+                and not tbo_active
+                and self.experts.allows_concurrent_shared_stream
+            ):
+                self._use_dual_stream = True
+            intermediate_size = config.moe_intermediate_size * config.n_shared_experts
+            self.shared_experts = DeepseekV2MLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=intermediate_size,
+                hidden_act=config.hidden_act,
+                quant_config=quant_config,
+                reduce_results=False,
+                prefix=f"{prefix}.shared_experts",
+            )
+
+        if self._use_dual_stream:
+            compilation_config = get_current_atom_config().compilation_config
+            compilation_config.static_forward_context[prefix] = self
+
+    def routed_expert_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # `otype` must match the correction bias -- see `_moe_router_dtype`.
+        router_logits = (
+            self.gate(hidden_states)
+            if self.router_dtype is None
+            else self.gate(hidden_states, otype=self.router_dtype)
+        )
+        final_hidden_states = self.experts(
+            hidden_states=hidden_states, router_logits=router_logits
+        )
+        return final_hidden_states
+
+    def combine_outputs(
+        self,
+        final_hidden_states: torch.Tensor,
+        shared_output: torch.Tensor | None,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        if shared_output is not None:
+            if hidden_states.dtype != torch.float16:
+                final_hidden_states = final_hidden_states + shared_output
+            else:
+                final_hidden_states = final_hidden_states + shared_output * (
+                    1.0 / self.routed_scaling_factor
+                )
+        if self.tp_size > 1 and self.reduce_results:
+            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
+        return final_hidden_states
+
+    def dual_stream_moe_forward(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        num_tokens, hidden_dim = hidden_states.shape
+        current_stream = torch.cuda.current_stream()
+        alt_stream = self.alt_stream
+
+        alt_stream.wait_stream(current_stream)
+
+        with torch.cuda.stream(alt_stream):
+            # final_hidden_states = self.routed_expert_forward(hidden_states)
+            shared_output = self.shared_experts(hidden_states)
+
+        final_hidden_states = self.routed_expert_forward(hidden_states)
+        # shared_output = self.shared_experts(hidden_states)
+
+        current_stream.wait_stream(alt_stream)
+
+        final_hidden_states = self.combine_outputs(
+            final_hidden_states, shared_output, hidden_states
+        )
+        return final_hidden_states.view(num_tokens, hidden_dim)
+
+    def single_stream_moe_forward(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        shared_output = None
+        if (
+            self.n_shared_experts is not None
+            and not self.is_rocm_aiter_fusion_shared_expert_enabled
+        ):
+            shared_output = self.shared_experts(hidden_states)
+
+        final_hidden_states = self.routed_expert_forward(hidden_states)
+        final_hidden_states = self.combine_outputs(
+            final_hidden_states, shared_output, hidden_states
+        )
+        return final_hidden_states
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        assert (
+            hidden_states.dim() == 2
+        ), f"Expected hidden_states to be 2D (seq_len, hidden_dim), but got {hidden_states.dim()}D, with shape {hidden_states.shape}"
+        assert (
+            hidden_states.shape[1] == self.experts.hidden_size
+        ), f"Hidden states dimension {hidden_states.shape[1]} does not match expected {self.experts.hidden_size}"
+
+        if self._use_dual_stream:
+            return torch.ops.aiter.maybe_dual_stream_forward(hidden_states, self.prefix)
+
+        # Non-dual-stream path: shared experts + routed experts sequentially
+        return self.single_stream_moe_forward(hidden_states)
+
+
+def yarn_get_mscale(scale: float = 1, mscale: float = 1) -> float:
+    import math
+
+    if scale <= 1:
+        return 1.0
+    return 0.1 * mscale * math.log(scale) + 1.0
+
+
+@DeepseekV32IndexerCacheDecoratorForPluginMode
+class DeepseekV32IndexerCache(nn.Module):
+    def __init__(
+        self, head_dim: int, dtype: torch.dtype, prefix: str, cache_config: str
+    ):
+        super().__init__()
+        self.kv_cache = [torch.tensor([])]
+        # Warmup compiles the OPUS custom op before the KV pool is bound.
+        # Keep a tensor input so rebinding the real scale plane after warmup
+        # cannot freeze a constant None into the level-3 compiled graph.
+        self.kv_cache_scale: torch.Tensor | None = torch.empty(0, dtype=torch.uint8)
+        self.head_dim = head_dim
+        self.prefix = prefix
+        self.cache_config = cache_config
+        self.dtype = dtype
+
+
+def _dequant_fp8_block_to_bf16(
+    weight_fp8: torch.Tensor,
+    scale: torch.Tensor,
+    block_size: int = 128,
+) -> torch.Tensor:
+    """Dequantize FP8 wk weights to BF16 for BF16-only fused GEMMs.
+
+    DeepSeek-V3.2 stores indexer.wk with block scales, while some PTPC
+    quantized checkpoints store a per-output-channel scale vector.
+    """
+    out_dim, in_dim = weight_fp8.shape
+    scale = scale.float()
+    if scale.dim() == 1:
+        if scale.numel() != out_dim:
+            raise ValueError(
+                "FP8 per-channel dequant expects one scale per output row, "
+                f"got scale {tuple(scale.shape)} for weight {tuple(weight_fp8.shape)}"
+            )
+        return (weight_fp8.float() * scale[:, None]).bfloat16()
+    if scale.dim() == 2 and tuple(scale.shape) == (out_dim, 1):
+        return (weight_fp8.float() * scale).bfloat16()
+
+    if out_dim % block_size != 0 or in_dim % block_size != 0:
+        raise ValueError(
+            "FP8 block dequant expects dimensions divisible by "
+            f"{block_size}, got {tuple(weight_fp8.shape)}"
+        )
+    expected_scale_shape = (out_dim // block_size, in_dim // block_size)
+    if tuple(scale.shape) != expected_scale_shape:
+        raise ValueError(
+            "FP8 block dequant scale shape mismatch: expected "
+            f"{expected_scale_shape}, got {tuple(scale.shape)} for weight "
+            f"{tuple(weight_fp8.shape)}"
+        )
+    weight = (
+        weight_fp8.unflatten(0, (-1, block_size))
+        .unflatten(-1, (-1, block_size))
+        .float()
+    )
+    return (weight * scale[:, None, :, None]).flatten(2, 3).flatten(0, 1).bfloat16()
+
+
+class FusedIndexerProjection(MergedReplicatedLinear):
+    """q_a, kv_a, the indexer's wk and weights_proj in one BF16 GEMM, every
+    checkpoint slice required (``indexer_projection_fusable``)."""
+
+    def __init__(self, *args, require_checkpoint_shards: bool = True, **kwargs):
+        self._checkpoint_shards: set[int] = set()
+        self._require_checkpoint_shards = require_checkpoint_shards
+        super().__init__(*args, **kwargs)
+        if len(self.output_sizes) != 4:
+            raise ValueError(
+                "Fused indexer projection requires q_a, kv_a, wk and weights_proj"
+            )
+
+    def weight_loader(self, param, loaded_weight, loaded_shard_id=None):
+        if param is not self.weight or loaded_shard_id not in (0, 1, 2, 3):
+            raise ValueError("Unexpected fused indexer projection checkpoint slice")
+        if loaded_weight.dtype != torch.bfloat16 or param.dtype != torch.bfloat16:
+            raise ValueError("Fused indexer projection requires original BF16 weights")
+        super().weight_loader(param, loaded_weight, loaded_shard_id)
+        self._checkpoint_shards.add(loaded_shard_id)
+
+    def process_weights_after_loading(self):
+        if self._require_checkpoint_shards and self._checkpoint_shards != {0, 1, 2, 3}:
+            raise RuntimeError(
+                "Incomplete fused indexer projection: missing checkpoint slices "
+                f"{sorted({0, 1, 2, 3} - self._checkpoint_shards)}"
+            )
+        super().process_weights_after_loading()
+
+
+def indexer_projection_fusable(quant_config, attn_prefix: str) -> bool:
+    """Whether an MLA layer's indexer wk / weights_proj can ride in its
+    fused_qkv_a_proj (``FusedIndexerProjection``): all three run unquantized
+    BF16, so packing changes no layer's format."""
+    return all(
+        effective_layer_quant(quant_config, f"{attn_prefix}.{name}")[0] == QuantType.No
+        for name in ("fused_qkv_a_proj", "indexer.wk", "indexer.weights_proj")
+    )
+
+
+class IndexerWkWeightsProjLinear(MergedReplicatedLinear):
+    """Fused Indexer wk + weights projection with FP8 wk load support."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        head_dim: int,
+        n_head: int,
+        prefix: str = "",
+    ):
+        self._wk_pending_weight: torch.Tensor | None = None
+        self._wk_pending_scale: torch.Tensor | None = None
+        self._wk_loaded = False
+        super().__init__(
+            hidden_size,
+            [head_dim, n_head],
+            bias=False,
+            quant_config=None,
+            prefix=prefix,
+        )
+        # Checkpoints may store indexer.wk as FP8 plus block or per-channel
+        # scales. The fused GEMM runs in BF16, so this parameter only helps
+        # collect the scale during loading and is not consumed in forward.
+        self.weight_scale = atom_parameter(
+            torch.empty(
+                ((head_dim + 127) // 128, (hidden_size + 127) // 128),
+                dtype=torch.float32,
+            )
+        )
+        self.weight_scale.weight_loader_process = self.weight_loader_process
+        self.weight_scale.weight_loader = self.weight_loader
+
+    def _maybe_load_pending_wk(self) -> None:
+        if self._wk_pending_weight is None or self._wk_pending_scale is None:
+            return
+        wk_weight_fp8 = self._wk_pending_weight
+        if wk_weight_fp8.device != self._wk_pending_scale.device:
+            wk_weight_fp8 = wk_weight_fp8.to(self._wk_pending_scale.device)
+        wk_weight = _dequant_fp8_block_to_bf16(
+            wk_weight_fp8,
+            self._wk_pending_scale,
+        )
+        super().weight_loader(self.weight, wk_weight, 0)
+        self._wk_pending_weight = None
+        self._wk_pending_scale = None
+        self._wk_loaded = True
+
+    def weight_loader(
+        self,
+        param: nn.Parameter,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: int | None = None,
+    ):
+        if param is self.weight_scale:
+            if loaded_shard_id == 0:
+                if param.data.shape == loaded_weight.shape:
+                    param.weight_loader_process(param.data, loaded_weight)
+                self._wk_pending_scale = loaded_weight.detach().clone()
+                self._maybe_load_pending_wk()
+            return
+
+        if (
+            param is self.weight
+            and loaded_shard_id == 0
+            and loaded_weight.dtype in _FP8_DTYPES
+        ):
+            self._wk_pending_weight = loaded_weight.detach().clone()
+            self._maybe_load_pending_wk()
+            return
+
+        if param is self.weight and loaded_shard_id == 0:
+            self._wk_pending_weight = None
+            self._wk_pending_scale = None
+            self._wk_loaded = True
+
+        super().weight_loader(param, loaded_weight, loaded_shard_id)
+
+    def process_weights_after_loading(self):
+        if not self._wk_loaded:
+            if self._wk_pending_weight is not None or (
+                self._wk_pending_scale is not None
+            ):
+                raise RuntimeError(
+                    "Incomplete FP8 indexer.wk load: both weight and weight_scale "
+                    "are required before building wk_weights_proj."
+                )
+            return
+        super().process_weights_after_loading()
+
+
+def sparse_attn_indexer_pcp(
+    hidden_states: torch.Tensor,
+    qr: torch.Tensor,
+    qr_scale: torch.Tensor | None,
+    positions: torch.Tensor,
+    layer_name: str,
+    sparse_kv_indices_buffer: torch.Tensor,
+) -> None:
+    """Dynamo-opaque wrapper around ``Indexer.forward_impl``.
+
+    Registered as a REGULAR custom op (like ``sparse_attn_indexer``), NOT a
+    splitting op. Opacity — not a graph *split* — is what defeats the bake:
+    Dynamo treats a custom op as a leaf and never traces the body, so the
+    runtime ``_pcp_active()`` branch inside the indexer (round-robin k all-gather
+    + separate q/k rope) is evaluated LIVE every forward instead of being frozen
+    to its dummy-warmup value (``False``). Prefill is not cudagraph-captured, so
+    the eager all-gather inside runs safely; decode never takes the PCP branch.
+
+    Why regular and not ``@mark_spliting_op``: adding a second split point
+    between ``qkv_a_proj`` and ``mla_attn`` shrinks the pre-attention submodule
+    to a handful of ops, and AOT-autograd then mis-resolves that tiny piece's
+    mutated-input index (``increment_version`` IndexError). Staying a plain
+    opaque op keeps the pre-attention submodule identical in shape to the
+    baseline's (which compiles cleanly).
+
+    Buffer mutation MUST be declared. ``forward_impl`` writes the indexer's
+    top-k result into ``sparse_kv_indices_buffer`` (via the nested eager
+    ``sparse_attn_indexer`` op) and ``mla_attn`` reads that same buffer to know
+    which KV to attend to. In the non-PCP path ``sparse_attn_indexer`` runs
+    *directly* in the traced graph and declares the sparse buffer mutated, so
+    inductor keeps the write ordered before the MLA read. Nesting it inside this
+    opaque op HIDES that write; with
+    ``mutates_args=[]`` inductor thinks the buffer is unchanged and the MLA reads
+    a stale / mis-ordered copy — visible as token-stutter corruption ("errerr",
+    doubled fragments) even on PCP-noop prompts. So the buffer is threaded
+    through as an explicit arg and re-declared mutated here, restoring the exact
+    write→read edge the baseline relies on. (Declaring the mutation re-triggers a
+    latent AOT-autograd ``increment_version`` bug on graphs with SymInt args,
+    which ``_install_increment_version_pcp_shim`` neutralizes.)
+
+    """
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    # Side effect: writes sparse_kv_indices_buffer (via nested eager
+    # sparse_attn_indexer). `self.sparse_kv_indices_buffer` is the same tensor
+    # object passed in, so the declared mutation matches the real one.
+    self.forward_impl(hidden_states, qr, qr_scale, positions)
+
+
+direct_register_custom_op(
+    op_name="sparse_attn_indexer_pcp",
+    op_func=sparse_attn_indexer_pcp,
+    mutates_args=["sparse_kv_indices_buffer"],
+    fake_impl=lambda *_args, **_kwargs: None,
+)
+
+
+@IndexerDecoratorForPluginMode
+class Indexer(nn.Module):
+    def __init__(
+        self,
+        atom_config: Config,
+        config: PretrainedConfig,
+        hidden_size: int,
+        q_lora_rank: int,
+        quant_config: QuantizationConfig | None,
+        cache_config: str,
+        use_wk_weights_proj_fusion: bool = True,
+        prefix: str = "",
+        *,
+        external_k_weights: bool = False,
+    ):
+        super().__init__()
+        self.atom_config = atom_config
+        self.config = config
+        self._indexer_fp4 = sparse_indexer_fp4_enabled(
+            atom_config.index_cache_dtype, config
+        )
+        self._index_cache_layout = (
+            (atom_config.index_cache_layout or PRESHUFFLE)
+            if self._indexer_fp4
+            else PRESHUFFLE
+        )
+        self._indexer_opus = self._indexer_fp4 and self._index_cache_layout == MFMA
+        # self.indexer_cfg = config.attn_module_list_cfg[0]["attn_index"]
+        self.topk_tokens = config.index_topk
+        self.n_head = config.index_n_heads  # 64
+        self.head_dim = config.index_head_dim  # 128
+        self.rope_dim = getattr(config, "index_rope_dim", config.qk_rope_head_dim)
+        if self._indexer_opus:
+            if self.n_head not in (32, 64) or self.rope_dim not in (0, 64):
+                raise ValueError("OPUS DSA FP4 requires 32/64 heads and RoPE 0/64")
+            from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+            connector = KVConnectorFactory.connector_name(
+                atom_config.kv_transfer_config
+            )
+            if atom_config.plugin_config or (
+                atom_config.kv_transfer_config and connector != "lmcache_mp"
+            ):
+                raise ValueError(
+                    "OPUS DSA FP4 supports only standalone lmcache_mp cache transfer; "
+                    "other connectors and plugin routes are not yet supported"
+                )
+        # A NoPE FP8 cache has its own writer: the RoPE writer requires 64
+        # rotary lanes and uses a different Q scale policy. Under DCP every
+        # rank still projects all Q rows; the writer skips negative K slots.
+        self.use_nope_cache_fusion = (
+            not self._indexer_fp4
+            and self.rope_dim == 0
+            and self.head_dim == 128
+            and not pcp_is_enabled()
+        )
+        self.external_k_weights = external_k_weights
+        # the q latent it is handed comes quantized with a scale (the owner's
+        # fused q norm + quant for q_b_proj); set by the owning attention
+        self.quantized_q = False
+        self.exchange_stream = None
+        if external_k_weights and pcp_is_enabled():
+            raise ValueError(
+                "External indexer projections require PCP1: the PCP op "
+                "(sparse_attn_indexer_pcp) projects k from the hidden states"
+            )
+        self.q_lora_rank = q_lora_rank  # 1536
+        # no tensor parallel, just replicated
+        self.wq_b = ReplicatedLinear(
+            self.q_lora_rank,
+            self.head_dim * self.n_head,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.wq_b",
+        )
+        self.scale_fmt = "ue8m0"
+        self.quant_func = get_hip_quant(QuantType.per_1x128)
+        self.quant_block_size = 128  # TODO: get from config
+        self.use_qk_rope_cache_fusion = (
+            ENABLE_DS_INDEXER_QK_ROPE_CACHE_FUSION
+            and _supports_fused_indexer_kernel_config(config)
+            and self.head_dim == self.quant_block_size
+            and self.rope_dim == self.head_dim // 2
+        )
+        self.use_wk_weights_proj_fusion = (
+            not external_k_weights
+            and use_wk_weights_proj_fusion
+            and self.use_qk_rope_cache_fusion
+        )
+        if external_k_weights:
+            # The owning attention packs these BF16 weight rows with its
+            # q_a/kv_a projection. Do not allocate duplicate parameters here.
+            self.wk = None
+            self.weights_proj = None
+        elif self.use_wk_weights_proj_fusion:
+            self.wk_weights_proj = IndexerWkWeightsProjLinear(
+                hidden_size,
+                self.head_dim,
+                self.n_head,
+                prefix=f"{prefix}.wk_weights_proj",
+            )
+        else:
+            self.wk = ReplicatedLinear(
+                hidden_size,
+                self.head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.wk",
+            )
+            self.weights_proj = ReplicatedLinear(
+                hidden_size,
+                self.n_head,
+                quant_config=None,
+                prefix=f"{prefix}.weights_proj",
+            )
+        self.k_norm = LayerNorm(self.head_dim, eps=1e-6, dtype=torch.float32)
+        self.softmax_scale = self.head_dim**-0.5
+        self._weights_scale = self.softmax_scale * self.n_head**-0.5
+        if self._indexer_fp4:
+            assert_fp4_indexer_supported(
+                packed_writer=self.use_qk_rope_cache_fusion or self._indexer_opus,
+                prefill_context_parallel=pcp_is_enabled(),
+            )
+
+        # TODO (zyongye) change dim to fp8 later to (self.head_dim + 4)
+        self.k_cache = DeepseekV32IndexerCache(
+            head_dim=self.head_dim + 4,
+            dtype=torch.uint8,
+            prefix=f"{prefix}.k_cache",
+            cache_config=cache_config,
+        )
+        self.max_model_len = atom_config.max_model_len
+        self.prefix = prefix
+        self.max_total_seq_len = atom_config.max_num_seqs * self.max_model_len
+        # Tensor-parallel ranks must select identical sparse KV, so ties break
+        # by global position; TP=1 keeps the regular top-k.
+        self.stable_topk = get_tensor_model_parallel_world_size() > 1
+        # register_metadata_builder("indexer_attn_metadata", self.k_cache.get_attn_backend().get_builder_cls())
+
+        self.sparse_kv_indices_buffer = torch.empty(0, dtype=torch.int32, device="cuda")
+        # DCP compact offsets/counts; rebound by the MLA metadata builder to the
+        # shared per-runner buffers (aiter_mla.py). Empty placeholders keep the
+        # custom-op signature valid when DCP is off.
+        self.dcp_sparse_kv_indptr_buffer = torch.empty(
+            0, dtype=torch.int32, device="cuda"
+        )
+        self.dcp_owned_counts_buffer = torch.empty(0, dtype=torch.int32, device="cuda")
+        atom_config.compilation_config.static_forward_context[prefix] = self
+
+        # Rope module used by `forward_impl` (and the `sparse_attn_indexer_pcp`
+        # splitting op, which can't take a module arg). Bound by the owning
+        # DeepseekV2MLAAttention right after construction; mirrors V4's
+        # `self.indexer.rotary_emb = self.rotary_emb`.
+        self.rotary_emb = None
+        # NoPE's unfused op never reads rotary tables, but the shared op ABI
+        # accepts tensors. A stable empty buffer avoids dereferencing None.
+        self.register_buffer("_empty_rope_cache", torch.empty(0), persistent=False)
+
+        self.sparse_attn_indexer_impl = torch.ops.aiter.sparse_attn_indexer
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        qr: torch.Tensor,
+        qr_scale: torch.Tensor | None,
+        positions,
+        rotary_emb=None,
+        *,
+        projected_k_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> None:
+        # Under PCP, route the whole indexer through the Dynamo-opaque
+        # `sparse_attn_indexer_pcp` op so the runtime `_pcp_active()` branch
+        # (round-robin k all-gather + separate q/k rope) evaluates live instead of
+        # being baked to its warmup value by torch.compile. `pcp_is_enabled()` is
+        # a run-level constant (pcp world size is fixed for the process), so this
+        # guard is compile-safe and a no-op — a direct `forward_impl` call, graph
+        # unchanged — for non-PCP and plugin (SGLang / vLLM / RTP) backends.
+        if pcp_is_enabled():
+            torch.ops.aiter.sparse_attn_indexer_pcp(
+                hidden_states,
+                qr,
+                qr_scale,
+                positions,
+                self.prefix,
+                self.sparse_kv_indices_buffer,
+            )
+            return
+        self.forward_impl(
+            hidden_states,
+            qr,
+            qr_scale,
+            positions,
+            rotary_emb,
+            projected_k_weights=projected_k_weights,
+        )
+
+    def forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        qr: torch.Tensor,
+        qr_scale: torch.Tensor | None,
+        positions,
+        rotary_emb=None,
+        *,
+        projected_k_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> None:
+        # The opaque PCP op can't pass a module, so it relies on
+        # the bound `self.rotary_emb`; direct callers (non-PCP / plugins) may still
+        # pass their own rope explicitly, which takes precedence.
+        if rotary_emb is None:
+            rotary_emb = self.rotary_emb
+        q = self.wq_b(qr, qr_scale)
+        q = q.view(-1, self.n_head, self.head_dim)
+
+        if self.external_k_weights:
+            k, weights = projected_k_weights
+        elif self.use_wk_weights_proj_fusion:
+            k, weights = torch.split(
+                self.wk_weights_proj(hidden_states),
+                [self.head_dim, self.n_head],
+                dim=-1,
+            )
+        else:
+            k = self.wk(hidden_states)
+            weights = self.weights_proj(hidden_states)
+
+        # Under PCP prefill the fused qk-rope-cache kernel cannot be used: it
+        # ropes q and writes k in one pass keyed on a single token count, but
+        # here q/weights are this rank's 1/pcp queries while k must become the
+        # FULL key set (every rank keeps full KV). So force the unfused path,
+        # all-gather k (and the key positions) to the full padded sequence, and
+        # rope q (1/pcp) and k (full) separately. The op then scores 1/pcp
+        # queries against the gathered full KV and writes the full k-cache.
+        pcp = _pcp_active()
+        # With compute_all_q_rope, DCP uses the fused path even when this rank's
+        # slot is -1: Q/weights are produced on every rank, positions are clamped
+        # for padded rows, and only the owner rank writes K cache.
+        unfused_qk_rope = (not self.use_qk_rope_cache_fusion) or pcp
+        positions_op = positions
+        if self.use_nope_cache_fusion or self._indexer_opus:
+            # The custom op publishes the normalized K and folds Q scales into
+            # head weights in one launch. Pass the unnormalized BF16 projections.
+            q_input = q
+        elif unfused_qk_rope:
+            if pcp:
+                pcp_ws = get_pcp_world_size()
+                # k is 1/pcp (from 1/pcp hidden); gather to full padded [S_pad].
+                k, positions_op = pcp_allgather_rerange_many([k, positions], pcp_ws)
+            k = self.k_norm(k)
+            if self.rope_dim:
+                q_pe, _ = torch.split(
+                    q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
+                )
+                k_pe, _ = torch.split(
+                    k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
+                )
+            if self.rope_dim and pcp:
+                # Rope q (1/pcp) and k (full) separately: they have different
+                # token counts under PCP so they can't share one rope call. The
+                # rope kernel is 2-component (ropes query AND key in place) and
+                # requires a non-None partner, so pass a throwaway of the
+                # matching length for the side we don't need. rope is in-place
+                # on the rotary_dim views (q_pe/k_pe alias q/k).
+                rotary_emb(positions, q_pe, torch.empty_like(q_pe))
+                rotary_emb(positions_op, torch.empty_like(k_pe), k_pe)
+            elif self.rope_dim:
+                q_pe, k_pe = rotary_emb(positions, q_pe, k_pe)
+
+            q = q.view(-1, self.head_dim)
+            q_fp8, q_scale = self.quant_func(q, quant_dtype=dtypes.fp8)
+            q_fp8 = q_fp8.view(-1, self.n_head, self.head_dim)
+            q_scale = q_scale.view(-1, self.n_head, 1)
+            weights = (weights.unsqueeze(-1) * q_scale * self._weights_scale).squeeze(
+                -1
+            )
+            q_input = q_fp8
+        else:
+            q_input = q
+
+        self.sparse_attn_indexer_impl(
+            hidden_states,
+            self.k_cache.prefix,
+            self.k_cache.kv_cache[0],
+            q_input,
+            k,
+            weights,
+            self.quant_block_size,
+            self.scale_fmt,
+            self.topk_tokens,
+            self.head_dim,
+            self.max_model_len,
+            self.max_total_seq_len,
+            self.sparse_kv_indices_buffer,
+            self.dcp_sparse_kv_indptr_buffer,
+            self.dcp_owned_counts_buffer,
+            self.k_norm.weight,
+            self.k_norm.bias,
+            self.k_norm.eps,
+            positions_op,
+            (
+                rotary_emb.cos_cache.squeeze(-2).squeeze(-2)
+                if self.rope_dim
+                else self._empty_rope_cache
+            ),
+            (
+                rotary_emb.sin_cache.squeeze(-2).squeeze(-2)
+                if self.rope_dim
+                else self._empty_rope_cache
+            ),
+            self._weights_scale,
+            rotary_emb.is_neox_style if self.rope_dim else False,
+            not unfused_qk_rope,
+            self.stable_topk,
+            **(
+                {"kv_cache_scale": self.k_cache.kv_cache_scale}
+                if self._indexer_opus
+                else {}
+            ),
+        )
+
+
+class DeepseekV2MLAAttention(nn.Module):
+    """
+    Main reference: DeepseekV2 paper, and FlashInfer Implementation
+    (https://arxiv.org/abs/2405.04434 and https://github.com/flashinfer-ai/flashinfer/pull/551).
+
+    For more info see MLACommonImpl in: vllm/attention/backends/mla/utils.py
+    """
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        hidden_size: int,
+        num_heads: int,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        v_head_dim: int,
+        q_lora_rank: int | None,
+        kv_lora_rank: int,
+        max_position_embeddings: int = 8192,
+        cache_config: str = "bf16",
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+        layer_num: int = 0,
+        use_indexer_wk_weights_proj_fusion: bool | None = None,
+        fold_indexer_projection: bool = False,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.qk_nope_head_dim = qk_nope_head_dim
+        self.qk_rope_head_dim = qk_rope_head_dim
+        self.qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
+        self.v_head_dim = v_head_dim
+
+        self.q_lora_rank = q_lora_rank
+        self.kv_lora_rank = kv_lora_rank
+        model_quant_config = quant_config
+
+        self.num_heads = num_heads
+        tp_size = get_tensor_model_parallel_world_size()
+        assert num_heads % tp_size == 0
+        self.num_local_heads = num_heads // tp_size
+
+        # DCP Query Replication: {} unless QREP is on -- see qrep_tp_override.
+        q_qrep_override = qrep_tp_override(tp_size)
+
+        self.scaling = self.qk_head_dim**-0.5
+        self.max_position_embeddings = max_position_embeddings
+        self.layer_num = layer_num
+
+        # For FP4 and use_triton_gemm(), fused_qkv_a_proj and q_b_proj are AITER-Triton FP4 GEMMs but o_proj remains AITER BF16 GEMMs,
+        # For FP8 and use_triton_gemm(), fused_qkv_a_proj is AITER-Triton FP8 GEMMs while others remain AITER FP8 GEMMs
+        q_a_proj_name = (
+            "fused_qkv_a_proj" if self.q_lora_rank is not None else "q_a_proj"
+        )
+        layer_quant_dtype = quant_config.get_layer_quant_config(
+            f"{prefix}.{q_a_proj_name}"
+        ).quant_dtype
+        layer_quant_type = quant_config.get_layer_quant_config(
+            f"{prefix}.{q_a_proj_name}"
+        ).quant_type
+        if layer_quant_dtype == dtypes.fp4x2:
+            if not use_triton_gemm():
+                source_quant_dtype = None
+                # Full-MXFP4 V2 checkpoints store attention weights/scales on disk.
+                # Keep their quant_config only for this narrow static Quark path.
+                q_a_proj_quant_config = quant_config.get_layer_quant_config(
+                    f"{prefix}.{q_a_proj_name}"
+                )
+                is_quark_static_mxfp4 = (
+                    q_a_proj_quant_config.quant_method == "quark"
+                    and layer_quant_type == QuantType.per_1x32
+                )
+                if is_quark_static_mxfp4:
+                    base_quant_config = quant_config
+                else:
+                    quant_config = None
+                    base_quant_config = None
+            else:
+                source_quant_dtype = torch.bfloat16
+                base_quant_config = None
+        else:
+            source_quant_dtype = None
+            # Check exclude patterns (e.g. W4A8 checkpoints exclude attention)
+            if quant_config is not None and quant_config._is_excluded(prefix):
+                quant_config = None
+                base_quant_config = None
+            else:
+                base_quant_config = quant_config
+
+        if self.q_lora_rank is not None:
+            # self.q_a_proj = ReplicatedLinear(self.hidden_size,
+            #                                  self.q_lora_rank,
+            #                                  bias=False,
+            #                                  quant_config=quant_config,
+            #                                  prefix=f"{prefix}.q_a_proj")
+            # a layer with its own indexer (``_fold_indexer_projection``)
+            fold_indexer = fold_indexer_projection and not _indexer_weights_shared(
+                config, prefix
+            )
+            projection_sizes = [
+                self.q_lora_rank,
+                self.kv_lora_rank + self.qk_rope_head_dim,
+            ]
+            self.qkv_a_split = [self.q_lora_rank, self.kv_lora_rank, qk_rope_head_dim]
+            if fold_indexer:
+                # the indexer's k and head weights ride in the same GEMM
+                index_sizes = [config.index_head_dim, config.index_n_heads]
+                self.qkv_a_split += index_sizes
+                self.fused_qkv_a_proj = FusedIndexerProjection(
+                    self.hidden_size,
+                    projection_sizes + index_sizes,
+                    bias=False,
+                    quant_config=None,
+                    prefix=f"{prefix}.fused_qkv_a_proj",
+                    require_checkpoint_shards=not get_current_atom_config().load_dummy,
+                )
+            else:
+                self.fused_qkv_a_proj = MergedReplicatedLinear(
+                    self.hidden_size,
+                    projection_sizes,
+                    bias=False,
+                    quant_config=quant_config,
+                    source_quant_dtype=source_quant_dtype,
+                    prefix=f"{prefix}.fused_qkv_a_proj",
+                )
+            # The fused qkv_a_proj forward calls *preshuffle* blockscale GEMMs, so
+            # its weight must be 16x16-shuffled even when the global non-preshuffle
+            # path (ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE=0) is selected. The loader
+            # honors this flag in LinearBase.process_weights_after_loading.
+            self.fused_qkv_a_proj.needs_preshuffled_weight = True
+            # Under Triton GEMMs the fused FP4 forward reads its weight scale directly.
+            self.fused_qkv_a_proj.needs_e8m0_shuffled_scale = use_triton_gemm()
+            self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
+            self.q_b_proj = ColumnParallelLinear(
+                q_lora_rank,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.q_b_proj",
+                source_quant_dtype=source_quant_dtype,
+                **q_qrep_override,
+            )
+        else:
+            self.q_proj = ColumnParallelLinear(
+                self.hidden_size,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.q_proj",
+                source_quant_dtype=source_quant_dtype,
+                **q_qrep_override,
+            )
+
+            self.kv_a_proj_with_mqa = ReplicatedLinear(
+                self.hidden_size,
+                self.kv_lora_rank + self.qk_rope_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.kv_a_proj_with_mqa",
+                source_quant_dtype=source_quant_dtype,
+            )
+        self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
+        self.kv_b_proj = ColumnParallelLinear(
+            self.kv_lora_rank,
+            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+            bias=False,
+            quant_config=(
+                quant_config if is_rocm_aiter_fp4bmm_enabled() else base_quant_config
+            ),
+            prefix=f"{prefix}.kv_b_proj",
+            source_quant_dtype=(
+                source_quant_dtype if is_rocm_aiter_fp4bmm_enabled() else None
+            ),
+        )
+        self.o_proj = RowParallelLinear(
+            self.num_heads * self.v_head_dim,
+            self.hidden_size,
+            bias=False,
+            quant_config=base_quant_config,
+            reduce_results=not ENABLE_ALLREDUCE_RMSNORM_FUSION,
+            prefix=f"{prefix}.o_proj",
+            source_quant_dtype=None,
+        )
+
+        rope_params = config.rope_parameters
+        rope_theta = rope_params.get("rope_theta") or 10000
+        # Only use YaRN scaling when config has it (e.g. DeepSeek with factor/type "yarn").
+        # GLM-5 has no rope_scaling in config -> use default RoPE (no scaling).
+        use_yarn = (
+            rope_params.get("factor", 1.0) not in (1.0, None)
+            or rope_params.get("type") in ("yarn", "deepseek_yarn")
+            or rope_params.get("rope_type") in ("yarn", "deepseek_yarn")
+        )
+        if use_yarn:
+            rope_scaling = dict(rope_params)
+            rope_scaling["rope_type"] = "deepseek_yarn"
+            if "original_max_position_embeddings" not in rope_scaling:
+                factor = float(rope_scaling.get("factor", 1.0))
+                rope_scaling["original_max_position_embeddings"] = (
+                    int(max_position_embeddings / factor)
+                    if factor > 0
+                    else max_position_embeddings
+                )
+        else:
+            rope_scaling = None
+        self.rotary_emb = get_rope(
+            qk_rope_head_dim,
+            rotary_dim=qk_rope_head_dim,
+            max_position=max_position_embeddings,
+            base=rope_theta,
+            rope_scaling=rope_scaling,
+            # DeepSeek's main MLA rope is interleaved (is_neox_style=False) when
+            # unspecified; GLM-5.x sets rope_interleave=true, i.e. also interleaved.
+            is_neox_style=is_neox_rope_style(
+                config, "rope_interleave", default_is_neox=False
+            ),
+        )
+        if rope_scaling:
+            mscale_all_dim = rope_scaling.get("mscale_all_dim", False)
+            scaling_factor = rope_scaling["factor"]
+            mscale = yarn_get_mscale(scaling_factor, float(mscale_all_dim))
+            self.scaling = self.scaling * mscale * mscale
+
+        self.is_v32 = hasattr(config, "index_topk")
+        self.skip_topk = False
+
+        if self.is_v32:
+            self.skip_topk = skips_index_topk(
+                config, _extract_layer_index_from_prefix(prefix)
+            )
+            self.indexer_rope_emb = get_rope(
+                qk_rope_head_dim,
+                rotary_dim=qk_rope_head_dim,
+                max_position=max_position_embeddings,
+                base=rope_theta,
+                rope_scaling=rope_scaling,
+                # DeepSeek-V3.2's indexer rope is neox (is_neox_style=True) when
+                # unspecified; GLM-5.x sets indexer_rope_interleave=true to override
+                # it to interleaved.
+                is_neox_style=is_neox_rope_style(
+                    config, "indexer_rope_interleave", default_is_neox=True
+                ),
+            )
+            if _indexer_weights_shared(config, prefix):
+                # GLM-5.2 IndexShare: reuses prior "full" layer's indexer; the
+                # forward and index-cache binding guard on `indexer is not None`.
+                self.indexer = None
+            else:
+                self.indexer = Indexer(
+                    get_current_atom_config(),
+                    config,
+                    hidden_size,
+                    q_lora_rank,
+                    base_quant_config,
+                    cache_config,
+                    (
+                        _can_fuse_indexer_wk_weights_proj(
+                            config,
+                            model_quant_config,
+                            [f"{prefix}.indexer"],
+                        )
+                        if use_indexer_wk_weights_proj_fusion is None
+                        else use_indexer_wk_weights_proj_fusion
+                    ),
+                    f"{prefix}.indexer",
+                    external_k_weights=fold_indexer_projection,
+                )
+                # Bind the indexer's rope so forward_impl (and the opaque
+                # sparse_attn_indexer_pcp op) can rope without receiving a
+                # module argument. Mirrors deepseek_v4.Attention.__init__.
+                self.indexer.rotary_emb = self.indexer_rope_emb
+        else:
+            self.indexer_rope_emb = None
+            self.indexer = None
+        # In the MLA backend, kv_cache includes both k_c and
+        # pe (i.e. decoupled position embeddings). In particular,
+        # the concat_and_cache_mla op requires
+        #     k_c.size(1) + k_pe.size(1) == kv_cache.size(2)
+        # i.e.
+        #     kv_lora_rank + qk_rope_head_dim == head_size
+
+        mla_modules = MLAModules(
+            q_lora_rank=self.q_lora_rank,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_nope_head_dim=self.qk_nope_head_dim,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            qk_head_dim=self.qk_head_dim,
+            v_head_dim=self.v_head_dim,
+            rotary_emb=self.rotary_emb,
+            q_proj=self.q_proj if self.q_lora_rank is None else self.q_b_proj,
+            kv_b_proj=self.kv_b_proj,
+            o_proj=self.o_proj,
+            indexer=self.indexer,
+            # v3.2 / GLM-5.2 runs sparse MLA on every layer. For GLM-5.2 IndexShare
+            # "shared" layers self.indexer is None, but they must still run sparse
+            # attention and reuse the prior full layer's top-k, so flag sparsity at
+            # the model level rather than per-layer.
+            is_sparse=self.is_v32,
+            topk_tokens=(config.index_topk if self.is_v32 else None),
+        )
+
+        self.mla_attn = Attention(
+            num_heads=self.num_local_heads,
+            head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
+            scale=self.scaling,
+            num_kv_heads=1,
+            kv_cache_dtype=cache_config,
+            layer_num=layer_num,
+            use_mla=True,
+            mla_modules=mla_modules,
+            prefix=prefix,
+        )
+
+        # Enable q/k RMSNorm + q quant fusion for FP8 and FP4. The larger
+        # qkv_a_proj + reduce + RMSNorm + quant fusion remains gated by
+        # use_triton_gemm() in forward(), because that path depends on Triton GEMM.
+        self.prefix = prefix
+        # Online-aware scheme for the fused q/kv norm+quant feeding q_b_proj:
+        # use the online target (applied after __init__), else the static config.
+        # layer_quant_dtype/type stay static for the fp4x2 weight-loading branch.
+        eff_dtype, eff_type = layer_quant_dtype, layer_quant_type
+        if quant_config is not None and quant_config.online_quant:
+            online_cfg = quant_config.get_layer_quant_config(
+                f"{prefix}.{q_a_proj_name}", use_online_quant=True
+            )
+            if not should_skip_online_quant(eff_type, eff_dtype, online_cfg):
+                eff_dtype, eff_type = online_cfg.quant_dtype, online_cfg.quant_type
+        self.quant_dtype = eff_dtype
+        self.qknorm_quant_type = None if eff_type is None else eff_type.value
+        self.fuse_qknorm_quant = False
+        # always fuse qknorm
+        self.fuse_qknorm = ENABLE_DS_QKNORM_FUSION
+        if (
+            quant_config is not None
+            and ENABLE_DS_QKNORM_QUANT_FUSION
+            and eff_dtype in (dtypes.fp8, dtypes.fp4x2)
+        ):
+            self.fuse_qknorm_quant = True
+        # The default fused Q/K norm path runs both norms and q_b_proj's MXFP4
+        # input quant in one launch where aiter serves the widths (gfx1250).
+        self.qkv_a_norm_fp4 = (
+            self.fuse_qknorm_quant or self.fuse_qknorm
+        ) and _qkv_a_norm_fp4_supported(self)
+        if self.indexer is not None:
+            # the fused q norm quantizes q for q_b_proj (``_fuse_rmsnorm_quant``)
+            self.indexer.quantized_q = (
+                self.fuse_qknorm_quant or self.fuse_qknorm
+            ) and eff_dtype in (dtypes.fp8, dtypes.fp4x2)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden_states_scale = None
+        # When input_layernorm fused AR+RMSNorm+quant, hidden_states is a tuple.
+        # A 3-tuple (fp8, scale, bf16) additionally carries the unquantized bf16
+        # normed activation for the v32 indexer (see RMSNorm.fused_quant_emit_bf16);
+        # a 2-tuple (fp8, scale) is the plain fused-quant output.
+        indexer_hidden = None
+        projected_k_weights = None  # the indexer's k and head weights, when folded
+        if isinstance(hidden_states, tuple):
+            if len(hidden_states) == 3:
+                hidden_states, hidden_states_scale, indexer_hidden = hidden_states
+            else:
+                hidden_states, hidden_states_scale = hidden_states
+
+        if self.q_lora_rank is not None:
+            q_uses_n32k4 = False
+            if self.quant_dtype == dtypes.fp4x2:
+                q_uses_n32k4 = uses_mxfp4_n32k4_scale(self.q_b_proj)
+                if self.is_v32 and self.indexer is not None and not self.skip_topk:
+                    q_uses_n32k4 = q_uses_n32k4 or uses_mxfp4_n32k4_scale(
+                        self.indexer.wq_b
+                    )
+            if self.fuse_qknorm_quant and use_triton_gemm():
+                q_scale_shuffle_padding = not (
+                    q_uses_n32k4 and hidden_states.shape[0] < MXFP4_QUANT_BLOCK_SIZE
+                )
+                q_c, q_c_scale, kv_c_normed, k_pe = (
+                    _fuse_qkv_a_proj_reduce_rmsnorm_quant(
+                        hidden_states,
+                        self.fused_qkv_a_proj.weight,
+                        self.fused_qkv_a_proj.weight_scale,
+                        self.q_a_layernorm.weight,
+                        self.q_a_layernorm.eps,
+                        self.kv_a_layernorm.weight,
+                        self.kv_a_layernorm.eps,
+                        self.q_lora_rank,
+                        self.kv_lora_rank,
+                        self.qk_rope_head_dim,
+                        dtype_quant=self.quant_dtype,
+                        hidden_states_quant_scale=hidden_states_scale,
+                        shuffle=True,
+                        scale_shuffle_padding=q_scale_shuffle_padding,
+                        group_size=128,
+                        output_unquantized_inp1=False,
+                        transpose_scale=True,
+                    )
+                )
+                hidden_states_or_q_c = q_c
+                hidden_states_or_q_c_scale = q_c_scale
+            else:
+                qkv_lora = self.fused_qkv_a_proj(hidden_states, hidden_states_scale)
+                # ckq = self.q_a_proj(hidden_states)
+                q_c, kv_c, k_pe, *index_kw = torch.split(
+                    qkv_lora, self.qkv_a_split, dim=-1
+                )
+                projected_k_weights = tuple(index_kw) or None
+                if (
+                    self.qkv_a_norm_fp4
+                    and q_c.dtype == torch.bfloat16
+                    and uses_mxfp4_n32k4_scale(self.q_b_proj)
+                ):
+                    # both norms and q_b_proj's MXFP4 input quant in one launch,
+                    # the scale in 32x4 tiles
+                    (
+                        hidden_states_or_q_c,
+                        hidden_states_or_q_c_scale,
+                        kv_c_normed,
+                    ) = _qkv_a_rmsnorm_fp4(
+                        q_c,
+                        self.q_a_layernorm.weight,
+                        self.q_a_layernorm.eps,
+                        kv_c,
+                        self.kv_a_layernorm.weight,
+                        self.kv_a_layernorm.eps,
+                    )
+                # fuse q_c norm + kv_c norm + quant of hidden_states_or_q_c
+                elif self.fuse_qknorm_quant or self.fuse_qknorm:
+                    q_shuffle = False
+                    q_scale_shuffle_padding = False
+                    if self.quant_dtype == dtypes.fp4x2 and (
+                        not use_triton_gemm() or q_uses_n32k4
+                    ):
+                        q_shuffle, q_scale_shuffle_padding = (
+                            _mxfp4_activation_quant_layout(q_c.shape[0])
+                        )
+                    (
+                        (hidden_states_or_q_c, hidden_states_or_q_c_scale),
+                        _,
+                        kv_c_normed,
+                        _,
+                    ) = _fuse_rmsnorm_quant(
+                        q_c,
+                        self.q_a_layernorm.weight,
+                        self.q_a_layernorm.eps,
+                        kv_c,
+                        self.kv_a_layernorm.weight,
+                        self.kv_a_layernorm.eps,
+                        None,
+                        dtype_quant=self.quant_dtype,
+                        shuffle=q_shuffle,
+                        scale_shuffle_padding=q_scale_shuffle_padding,
+                        group_size=128,
+                        quant_type=self.qknorm_quant_type,
+                        output_unquantized_inp1=False,
+                        transpose_scale=True,
+                    )
+                else:
+                    hidden_states_or_q_c = self.q_a_layernorm(q_c)
+        else:
+            hidden_states_or_q_c = hidden_states
+            kv_c, k_pe = torch.split(
+                self.kv_a_proj_with_mqa(hidden_states, hidden_states_scale),
+                [self.kv_lora_rank, self.qk_rope_head_dim],
+                dim=-1,
+            )
+        if not self.fuse_qknorm_quant and not self.fuse_qknorm:
+            kv_c_normed = self.kv_a_layernorm(kv_c)
+            hidden_states_or_q_c_scale = None
+        if self.is_v32 and self.indexer is not None and not self.skip_topk:
+            # The indexer's wk/weights_proj GEMMs run in BF16. When input_layernorm
+            # fused the quant it emits a bf16 mirror (indexer_hidden); otherwise
+            # hidden_states is already the bf16 normed activation.
+            self.indexer(
+                indexer_hidden if indexer_hidden is not None else hidden_states,
+                hidden_states_or_q_c,
+                hidden_states_or_q_c_scale,
+                positions,
+                self.indexer_rope_emb,
+                projected_k_weights=projected_k_weights,
+            )
+
+        return self.mla_attn(
+            hidden_states_or_q_c,
+            kv_c_normed,
+            k_pe,
+            positions,
+            hidden_states_or_q_c_scale,
+        )
+
+
+class DeepseekV2DecoderLayer(nn.Module):
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        prefix: str,
+        cache_config: str = "bf16",
+        quant_config: QuantizationConfig | None = None,
+        layer_num: int = 0,
+        is_mtp_block: bool = False,
+        alt_stream: torch.cuda.Stream | None = None,
+        use_indexer_wk_weights_proj_fusion: bool | None = None,
+        fold_indexer_projection: bool = False,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
+        # DecoderLayers are created with `make_layers` which passes the prefix
+        # with the layer's index.
+        layer_idx = int(prefix.split(sep=".")[-1])
+        self.layer_idx = layer_idx
+        self.quant_dtype = None
+        self.input_norm_quant_type = None
+
+        self.self_attn = DeepseekV2MLAAttention(
+            config=config,
+            hidden_size=self.hidden_size,
+            num_heads=config.num_attention_heads,
+            qk_nope_head_dim=config.qk_nope_head_dim,
+            qk_rope_head_dim=config.qk_rope_head_dim,
+            v_head_dim=config.v_head_dim,
+            q_lora_rank=config.q_lora_rank if hasattr(config, "q_lora_rank") else None,
+            kv_lora_rank=config.kv_lora_rank,
+            max_position_embeddings=max_position_embeddings,
+            cache_config=cache_config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.self_attn",
+            layer_num=layer_num,
+            use_indexer_wk_weights_proj_fusion=use_indexer_wk_weights_proj_fusion,
+            fold_indexer_projection=fold_indexer_projection,
+        )
+
+        # Keep input RMSNorm quant fusion narrow: non-Triton FP8 activation quant is only supported for per-token layouts.
+        # Block/group FP8 would hit aiter's dynamic_per_group_scaled_quant FP8 path, which is not implemented.
+        # The non-Triton FP4 path is only enabled for the pure global MXFP4 DeepSeek v2 checkpoint layout.
+        # Because AR_RMS and RMS_Quant cannot co-exist for input_layernorm, this block of codes ensures 3 things when ATOM_ENABLE_DS_INPUT_RMSNORM_QUANT_FUSION is turned on:
+        #   1. RMS_Quant fusion is only used for input_layernorm
+        #   2. The reduce_results variable is re-enabled for feed forward layers (MOE and MLP), because AR_RMS is now disabled in the beginning of the next layer
+        #   3. AR_RMS is turned off for input_layernorm but still enabled for post_attention_layernorm if ENABLE_ALLREDUCE_RMSNORM_FUSION is turned on
+        attn_input_proj_name = (
+            "fused_qkv_a_proj"
+            if getattr(config, "q_lora_rank", None) is not None
+            else "q_proj"
+        )
+        if quant_config is not None:
+            attn_input_layer_name = f"{prefix}.self_attn.{attn_input_proj_name}"
+            attn_input_quant_config = quant_config.get_layer_quant_config(
+                attn_input_layer_name
+            )
+
+            def uses_quantized_attn_input(layer_quant_config):
+                return (
+                    layer_quant_config.quant_type != QuantType.No
+                    and layer_quant_config.quant_dtype in (dtypes.fp8, dtypes.fp4x2)
+                )
+
+            # Consult the online override whenever it actually applies (same rule
+            # as should_skip_online_quant, which governs the real weight quant in
+            # the input_norm_fused_quant block below) — not only when the base is
+            # unquantized. A block-scale FP8 base that ptpc-online overrides to
+            # per_Token must report per_Token here; otherwise quant_dtype /
+            # input_norm_quant_type disagree with the actual runtime quant.
+            if quant_config.online_quant:
+                online_cfg = quant_config.get_layer_quant_config(
+                    attn_input_layer_name,
+                    use_online_quant=True,
+                )
+                if not should_skip_online_quant(
+                    attn_input_quant_config.quant_type,
+                    attn_input_quant_config.quant_dtype,
+                    online_cfg,
+                ):
+                    attn_input_quant_config = online_cfg
+
+            if uses_quantized_attn_input(attn_input_quant_config):
+                self.quant_dtype = attn_input_quant_config.quant_dtype
+                self.input_norm_quant_type = attn_input_quant_config.quant_type.value
+        self.fuse_input_norm_quant = False
+        self.fuse_ar_input_norm = ENABLE_ALLREDUCE_RMSNORM_FUSION
+        # DSA models (e.g., GLM-5/DeepSeek-V3.2): the indexer's wk/weights_proj GEMMs
+        # run in BF16 and consume the same normed activation, so the RMSNorm(+quant)
+        # must also emit the pre-quant bf16 mirror. Gate the mirror on this layer
+        # actually owning an active indexer (shared / skip_topk layers don't).
+        is_v32 = getattr(self.self_attn, "is_v32", False)
+        emit_bf16_for_indexer = (
+            is_v32
+            and getattr(self.self_attn, "indexer", None) is not None
+            and not getattr(self.self_attn, "skip_topk", False)
+        )
+        self.emit_bf16_for_indexer = emit_bf16_for_indexer
+        if quant_config is not None and ENABLE_DS_INPUT_RMSNORM_QUANT_FUSION:
+            enable_fp8_input_norm_quant = self.quant_dtype == dtypes.fp8 and (
+                use_triton_gemm()
+                or self.input_norm_quant_type == QuantType.per_Token.value
+            )
+            enable_fp4_input_norm_quant = self.quant_dtype == dtypes.fp4x2 and (
+                use_triton_gemm()
+                or _enable_non_triton_global_mxfp4_input_norm_quant(
+                    config,
+                    quant_config,
+                    self.quant_dtype,
+                    is_mtp_block,
+                )
+            )
+            self.fuse_input_norm_quant = (
+                enable_fp8_input_norm_quant or enable_fp4_input_norm_quant
+            )
+        # When both AR fusion and quant fusion are on they can't co-exist on one
+        # input_layernorm.
+        if self.fuse_input_norm_quant and self.fuse_ar_input_norm:
+            if self.layer_idx == 0:
+                logger.info(
+                    "Warning: Both ENABLE_ALLREDUCE_RMSNORM_FUSION and ENABLE_DS_INPUT_RMSNORM_QUANT_FUSION are enabled, INPUT_RMSNORM_QUANT_FUSION is applied on layer 0, ALLREDUCE_RMSNORM_FUSION (with possible quant fusion) is applied on other layers."
+                )
+            else:
+                self.fuse_input_norm_quant = False
+
+        if (
+            config.n_routed_experts is not None
+            and layer_idx >= config.first_k_dense_replace
+            and layer_idx % config.moe_layer_freq == 0
+        ):
+            self.mlp = DeepseekV2MoE(
+                config=config,
+                quant_config=quant_config,
+                reduce_results=not self.fuse_ar_input_norm,
+                prefix=f"{prefix}.mlp",
+                alt_stream=alt_stream,
+                layer_id=None if is_mtp_block else layer_idx,
+            )
+        else:
+            self.mlp = DeepseekV2MLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                hidden_act=config.hidden_act,
+                quant_config=quant_config,
+                reduce_results=not self.fuse_ar_input_norm,
+                prefix=f"{prefix}.mlp",
+            )
+        # Fuse activation quant into the AR+RMSNorm when the attention input
+        # projection is per-1x128/per-token FP8, so the GEMM consumes the
+        # (fp8, scale) directly. self.quant_dtype / self.input_norm_quant_type
+        # were already resolved above (including the online-quant override).
+        # Restricted to the fused_qkv_a_proj MLA path: on the q_proj path the
+        # normed output also feeds kv_a_proj_with_mqa, whose quant isn't checked
+        # here, so fusing there could emit the wrong dtype for that GEMM.
+        input_norm_fused_quant = (
+            attn_input_proj_name == "fused_qkv_a_proj"
+            and self.quant_dtype == dtypes.fp8
+            and self.input_norm_quant_type
+            in (QuantType.per_1x128.value, QuantType.per_Token.value)
+        )
+        fused_allreduce = (
+            self.fuse_ar_input_norm and self.layer_idx > 0 and not is_mtp_block
+        )
+        self.input_layernorm = RMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_allreduce=fused_allreduce,
+            fused_quant=fused_allreduce and input_norm_fused_quant,
+            fused_quant_emit_bf16=(
+                fused_allreduce and input_norm_fused_quant and emit_bf16_for_indexer
+            ),
+            quant_config=quant_config,
+            prefix=f"{prefix}.self_attn.{attn_input_proj_name}",
+        )
+        self.post_attention_layernorm = RMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_allreduce=ENABLE_ALLREDUCE_RMSNORM_FUSION,
+        )
+        self.routed_scaling_factor = config.routed_scaling_factor
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+    ) -> torch.Tensor:
+        # Self Attention
+        if self.fuse_input_norm_quant:
+            assert self.quant_dtype is not None
+            weight = self.input_layernorm.weight
+            eps = self.input_layernorm.eps
+            if self.quant_dtype == dtypes.fp4x2:
+                shuffle_input_norm_quant, scale_shuffle_padding = (
+                    _mxfp4_activation_quant_layout(hidden_states.shape[0])
+                )
+            else:
+                shuffle_input_norm_quant = True
+                scale_shuffle_padding = True
+            if residual is None:
+                residual = hidden_states
+                (
+                    (hidden_states_quant, hidden_states_quant_scale),
+                    hidden_states_bf16,
+                    _,
+                    _,
+                ) = _fuse_rmsnorm_quant(
+                    hidden_states,
+                    weight,
+                    eps,
+                    None,
+                    None,
+                    None,
+                    None,
+                    dtype_quant=self.quant_dtype,
+                    shuffle=shuffle_input_norm_quant,
+                    scale_shuffle_padding=scale_shuffle_padding,
+                    group_size=128,
+                    quant_type=self.input_norm_quant_type,
+                    output_unquantized_inp1=self.emit_bf16_for_indexer,
+                    transpose_scale=True,
+                )
+            else:
+                (
+                    (hidden_states_quant, hidden_states_quant_scale),
+                    hidden_states_bf16,
+                    _,
+                    residual,
+                ) = _fuse_rmsnorm_quant(
+                    hidden_states,
+                    weight,
+                    eps,
+                    None,
+                    None,
+                    None,
+                    residual,
+                    dtype_quant=self.quant_dtype,
+                    shuffle=shuffle_input_norm_quant,
+                    scale_shuffle_padding=scale_shuffle_padding,
+                    group_size=128,
+                    quant_type=self.input_norm_quant_type,
+                    output_unquantized_inp1=self.emit_bf16_for_indexer,
+                    transpose_scale=True,
+                )
+
+            # v32 indexer layers: pass the bf16 mirror as the 3rd tuple slot so the
+            # indexer's BF16 wk/weights_proj GEMMs get bf16, while qkv proj gets fp8.
+            if self.emit_bf16_for_indexer:
+                hidden_states = (
+                    hidden_states_quant,
+                    hidden_states_quant_scale,
+                    hidden_states_bf16,
+                )
+            else:
+                hidden_states = (hidden_states_quant, hidden_states_quant_scale)
+
+        else:
+            if residual is None:
+                residual = hidden_states
+                hidden_states = self.input_layernorm(hidden_states)
+            else:
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
+
+        hidden_states = self.self_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+        )
+
+        if hidden_states.dtype == torch.float16:
+            # Fix FP16 overflow
+            # We scale both hidden_states and residual before
+            # rmsnorm, and rmsnorm result would not affect by scale.
+            hidden_states *= 1.0 / self.routed_scaling_factor
+            if self.layer_idx == 0:
+                # The residual is shared by all layers, we only scale it on
+                # first layer.
+                residual *= 1.0 / self.routed_scaling_factor
+
+        # Fully Connected
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        hidden_states = self.mlp(hidden_states)
+
+        if isinstance(self.mlp, DeepseekV2MLP) and hidden_states.dtype == torch.float16:
+            # Fix FP16 overflow
+            # Scaling the DeepseekV2MLP output, it is the input of
+            # input_layernorm of next decoder layer.
+            # The scaling of DeepseekV2MOE output would be done in the forward
+            # of DeepseekV2MOE
+            hidden_states *= 1.0 / self.routed_scaling_factor
+
+        return hidden_states, residual
+
+
+def use_replicated_vocab_embed(config: PretrainedConfig) -> bool:
+    """Whether to hold the full vocab embedding on every TP rank (local lookup,
+    no post-embedding all-reduce) instead of a ``VocabParallelEmbedding`` shard.
+
+    Enabled by default (gated by ``ATOM_REPLICATE_VOCAB_EMBED``) for GLM-5.2
+    (``glm_moe_dsa``) — both the main model and its MTP draft — whose embedding is
+    independent of the still TP-sharded ``lm_head`` (``tie_word_embeddings=False``),
+    so the lookup is bit-identical to the sharded masked-embedding + all-reduce
+    path.
+
+    Enabled under the **vLLM** plugin as well: its MTP proposer unconditionally
+    shares the *target* model's ``embed_tokens`` into the draft
+    (``llm_base_proposer._maybe_share_embeddings``), so replicating the main
+    model's table also removes the per-step all-reduce from the draft rollout —
+    and the plugin loader honours each param's ``weight_loader`` so every rank
+    loads the full (un-sharded) table. Left on the sharded path for the SGLang/RTP
+    plugins (their embedding lifecycle is not verified here) and whenever the
+    embedding is tied to the sharded head.
+
+    The GLM-5.2 main model keeps ``model_type == "glm_moe_dsa"``; its MTP draft
+    config has ``model_type`` rewritten to ``"deepseek_mtp"`` (see
+    ``SpeculativeConfig.hf_config_override``) but still carries the GLM-only
+    ``index_share_for_mtp_iteration`` flag, so we detect either.
+    """
+    if not envs.ATOM_REPLICATE_VOCAB_EMBED:
+        return False
+    if getattr(config, "tie_word_embeddings", False):
+        return False
+    return getattr(config, "model_type", None) == "glm_moe_dsa" or bool(
+        getattr(config, "index_share_for_mtp_iteration", False)
+    )
+
+
+@token_graph
+@support_torch_compile
+class DeepseekV2Model(nn.Module):
+    def __init__(
+        self,
+        atom_config: Config,
+        prefix: str = "",
+        layer_type: type[nn.Module] = DeepseekV2DecoderLayer,
+        use_indexer_wk_weights_proj_fusion: bool | None = None,
+        fold_indexer_projection: bool = False,
+    ):
+        super().__init__()
+
+        config = atom_config.hf_config
+        cache_config = atom_config.kv_cache_dtype
+        quant_config = atom_config.quant_config
+        self.config = config
+
+        self.vocab_size = config.vocab_size
+        self.is_v32 = hasattr(config, "index_topk")
+
+        if get_pp_group().is_first_rank:
+            if use_replicated_vocab_embed(config):
+                # GLM-5.2: full table per rank, no post-embedding all-reduce.
+                self.embed_tokens = ReplicatedEmbedding(
+                    config.vocab_size,
+                    config.hidden_size,
+                )
+                logger.info(
+                    "vocab embedding: REPLICATED (full %d-row table per rank, "
+                    "no post-embed all-reduce)",
+                    config.vocab_size,
+                )
+            else:
+                self.embed_tokens = VocabParallelEmbedding(
+                    config.vocab_size,
+                    config.hidden_size,
+                )
+        else:
+            self.embed_tokens = PPMissingLayer()
+
+        self.alt_stream: torch.cuda.Stream | None = None
+        if getattr(config, "n_shared_experts", None) is not None:
+            self.alt_stream = torch.cuda.Stream()
+
+        _alt_stream = self.alt_stream
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            config.num_hidden_layers,
+            lambda prefix, layer_num=None: DeepseekV2DecoderLayer(
+                config,
+                prefix,
+                cache_config=cache_config,
+                quant_config=quant_config,
+                layer_num=layer_num,
+                alt_stream=_alt_stream,
+                use_indexer_wk_weights_proj_fusion=use_indexer_wk_weights_proj_fusion,
+                fold_indexer_projection=fold_indexer_projection,
+            ),
+            prefix=f"{prefix}.layers",
+            layer_num_offset=0,
+        )
+
+        # fused_allreduce will have to be turned off here if the fuse_ar_input_norm variable is False in the last layer
+        if get_pp_group().is_last_rank:
+            self.norm = RMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+                fused_allreduce=self.layers[self.end_layer - 1].fuse_ar_input_norm,
+            )
+        else:
+            self.norm = PPMissingLayer()
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
+
+        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+            ["hidden_states", "residual"], config.hidden_size
+        )
+
+    def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        if get_pp_group().is_first_rank:
+            if inputs_embeds is not None:
+                hidden_states = inputs_embeds
+            else:
+                hidden_states = self.get_input_embeddings(input_ids)
+            residual = None
+        else:
+            assert intermediate_tensors is not None
+            hidden_states = intermediate_tensors["hidden_states"]
+            residual = intermediate_tensors["residual"]
+
+        aux_hidden_states = []
+        for idx in range(self.start_layer, self.end_layer):
+            layer = self.layers[idx]
+            if idx in self.aux_hidden_state_layers:
+                aux_hidden_states.append(
+                    hidden_states if residual is None else hidden_states + residual
+                )
+            hidden_states, residual = layer(positions, hidden_states, residual)
+
+        if not get_pp_group().is_last_rank:
+            return IntermediateTensors(
+                {"hidden_states": hidden_states, "residual": residual}
+            )
+
+        hidden_states, _ = self.norm(hidden_states, residual)
+
+        if aux_hidden_states:
+            return hidden_states, aux_hidden_states
+        return hidden_states
+
+    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        # Params for weights, fp8 weight scales, fp8 activation scales
+        # (param_name, weight_name, expert_id, shard_id)
+        return FusedMoE.make_expert_params_mapping(
+            ckpt_gate_proj_name="gate_proj",
+            ckpt_down_proj_name="down_proj",
+            ckpt_up_proj_name="up_proj",
+            num_experts=self.config.n_routed_experts
+            + (self.config.n_shared_experts or 0),
+        )
+
+
+class DeepseekV2ForCausalLM(nn.Module):
+    def __init__(
+        self,
+        atom_config: Config,
+        prefix: str = "",
+        layer_type: type[nn.Module] = DeepseekV2DecoderLayer,
+    ):
+        super().__init__()
+        config = atom_config.hf_config
+        quant_config = atom_config.quant_config
+        self.config = config
+        self.quant_config = quant_config
+
+        model_prefix = maybe_prefix(prefix, "model")
+        attn_module_list_cfg = getattr(config, "attn_module_list_cfg", None)
+        indexer_prefixes = []
+        if isinstance(attn_module_list_cfg, (list, tuple)):
+            indexer_prefixes = [
+                f"{model_prefix}.layers.{layer_idx}.self_attn.indexer"
+                for layer_idx, layer_cfg in enumerate(attn_module_list_cfg)
+                if isinstance(layer_cfg, dict)
+                and layer_cfg.get("attn_index") is not None
+            ]
+        if not indexer_prefixes:
+            indexer_prefixes = [f"{model_prefix}.layers.0.self_attn.indexer"]
+        use_indexer_wk_weights_proj_fusion = _can_fuse_indexer_wk_weights_proj(
+            config,
+            quant_config,
+            indexer_prefixes,
+        )
+        if hasattr(config, "q_lora_rank") and config.q_lora_rank is not None:
+            self.packed_modules_mapping = {
+                "q_a_proj": ("fused_qkv_a_proj", 0),
+                "kv_a_proj_with_mqa": ("fused_qkv_a_proj", 1),
+                "gate_proj": ("gate_up_proj", 0),
+                "up_proj": ("gate_up_proj", 1),
+            }
+        else:
+            self.packed_modules_mapping = {
+                "gate_proj": ("gate_up_proj", 0),
+                "up_proj": ("gate_up_proj", 1),
+            }
+        fold_indexer_projection = _fold_indexer_projection(
+            config, quant_config, model_prefix
+        )
+        if fold_indexer_projection:
+            self.packed_modules_mapping.update(
+                {
+                    "indexer.wk": ("fused_qkv_a_proj", 2),
+                    "indexer.weights_proj": ("fused_qkv_a_proj", 3),
+                }
+            )
+        elif use_indexer_wk_weights_proj_fusion:
+            self.packed_modules_mapping.update(
+                {
+                    "indexer.wk": ("indexer.wk_weights_proj", 0),
+                    "indexer.weights_proj": ("indexer.wk_weights_proj", 1),
+                }
+            )
+
+        self.model = DeepseekV2Model(
+            atom_config=atom_config,
+            prefix=model_prefix,
+            layer_type=layer_type,
+            use_indexer_wk_weights_proj_fusion=use_indexer_wk_weights_proj_fusion,
+            fold_indexer_projection=fold_indexer_projection,
+        )
+        if get_pp_group().is_last_rank:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                org_num_embeddings=config.vocab_size,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+        else:
+            self.lm_head = PPMissingLayer()
+
+        self.make_empty_intermediate_tensors = (
+            self.model.make_empty_intermediate_tensors
+        )
+
+    def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.model.get_input_embeddings(input_ids)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        # ---- Prefill Context Parallel (PCP) query split ------------------
+        # During prefill with pcp_size > 1 the token sequence is round-robin
+        # split so each PCP rank runs the whole model (embed / norm / q-proj /
+        # MoE) on only 1/pcp of the tokens. The attention modules re-materialise
+        # the full KV internally (see DeepseekV2MLAAttention / Indexer /
+        # MLAAttention), so decode and the cache layout are untouched. When PCP
+        # is inactive (`pcp=1` or decode) this whole block is skipped and the
+        # forward is identical to the original path.
+        pcp = _pcp_active()
+        # FusedMoE gathers its routed rows across the PCP group on this flag.
+        # The vLLM plugin installs no ATOM context (and runs no PCP).
+        context = get_forward_context().context
+        if context is not None:
+            context.pcp_split = pcp
+        n_global = positions.shape[0]
+        if pcp:
+            pcp_ws = get_pcp_world_size()
+            n_pad = pcp_pad_len(n_global, pcp_ws) - n_global
+            positions = pcp_round_robin_split(pcp_pad_dense(positions, n_pad), pcp_ws)
+            if input_ids is not None:
+                input_ids = pcp_round_robin_split(
+                    pcp_pad_dense(input_ids, n_pad), pcp_ws
+                )
+            if inputs_embeds is not None:
+                inputs_embeds = pcp_round_robin_split(
+                    pcp_pad_dense(inputs_embeds, n_pad), pcp_ws
+                )
+
+        hidden_states = self.model(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )
+
+        # ---- PCP gather: 1/pcp rows -> full token order, then drop pad ----
+        # Only the last PP rank produces real hidden states; earlier stages
+        # forward IntermediateTensors (already 1/pcp) unchanged.
+        if pcp and get_pp_group().is_last_rank:
+            if isinstance(hidden_states, tuple):
+                hs, *aux = (
+                    g[:n_global]
+                    for g in pcp_allgather_rerange_many(
+                        [hidden_states[0], *hidden_states[1]], pcp_ws
+                    )
+                )
+                hidden_states = (hs, aux)
+            elif isinstance(hidden_states, torch.Tensor):
+                hidden_states = pcp_allgather_rerange(hidden_states, pcp_ws)[:n_global]
+        return hidden_states
+
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        logits = self.lm_head(hidden_states)
+        return logits
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        return IntermediateTensors(
+            {
+                "hidden_states": torch.zeros(
+                    (batch_size, self.config.hidden_size), dtype=dtype, device=device
+                ),
+                "residual": torch.zeros(
+                    (batch_size, self.config.hidden_size), dtype=dtype, device=device
+                ),
+            }
+        )
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.aux_hidden_state_layers = layers
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        """Default Eagle3 aux hidden-state layer ids: early / middle / late
+        of the target model. Aligned with vLLM's default (see
+        vllm/model_executor/models/deepseek_v2.py).
+        """
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
+
+    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        return self.model.get_expert_mapping()
+
+
+class DeepseekV3ForCausalLM(DeepseekV2ForCausalLM):
+    # DeepSeek-V3.2's indexer weights projection is BF16.  Keep the original
+    # checkpoint path and the fused ATOM path excluded from default quantization.
+    quant_default_exclude_layers: ClassVar[list[str]] = [
+        "*.indexer.weights_proj",
+        "*.indexer.wk_weights_proj",
+    ]
+
+
+class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
+    """GLM 5.0 MoE (structurally similar to DeepSeek v3.2). Reuses DeepseekV2 implementation."""
+
+    # GLM-5's HF quant config uses `indexers_proj` in modules_to_not_convert, but
+    # the unfused ATOM module path is `indexer.weights_proj`.  Keep that path
+    # excluded so FP4/MXFP4 fallback does not quantize the BF16 projection.
+    quant_exclude_name_mapping: ClassVar[dict[str, str]] = {
+        # HF quant config uses "indexers_proj" but the ATOM module path is
+        # "indexer.weights_proj".  str.replace translates each exclude entry.
+        "indexers_proj": "indexer.weights_proj",
+    }
+    # IQ2R checkpoints store each layer's routed and fused shared experts as one
+    # stacked gate/up and down matrix.
+    weights_mapping: ClassVar[dict[str, str]] = {
+        ".mlp.up_gate_proj.0.iq2r_data": ".mlp.experts.w13_weight",
+        ".mlp.up_gate_proj.0.iq2r_auxiliary": ".mlp.experts.w13_weight_scale",
+        ".mlp.down_proj.0.iq2r_data": ".mlp.experts.w2_weight",
+        ".mlp.down_proj.0.iq2r_auxiliary": ".mlp.experts.w2_weight_scale",
+        ".mlp.up_gate_proj.0.iq2r_tN": ".mlp.experts.w13_iq2r_tile_n",
+        ".mlp.down_proj.0.iq2r_tN": ".mlp.experts.w2_iq2r_tile_n",
+    }
+
+    def __init__(
+        self,
+        atom_config: Config,
+        prefix: str = "",
+        layer_type: type[nn.Module] = DeepseekV2DecoderLayer,
+    ):
+        super().__init__(atom_config, prefix, layer_type)
+
+        from atom.models.glm52.mono.dispatch import MonoDecode
+
+        self._mono = MonoDecode(self, atom_config)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        if self._mono.supports(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        ):
+            return self._mono.forward(input_ids, positions, inputs_embeds)
+        return super().forward(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )

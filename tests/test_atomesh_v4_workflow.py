@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Execute the workflow matrix builder and V4 accuracy paths without GPUs."""
+
+import os
+import subprocess
+import unittest
+from pathlib import Path
+
+from atomesh_workflow_helpers import load_workflow, run_matrix_step, workflow_step
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / ".github/scripts/atomesh"
+MODEL = "DeepSeek-V4-Pro-0813"
+
+
+class V4WorkflowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.script = workflow_step(load_workflow(), "matrix")
+
+    def matrix(self, event="push", schedule="", **overrides):
+        env = {
+            "GITHUB_EVENT_NAME": event,
+            "EVENT_SCHEDULE": schedule,
+            "SUITE": "smoke",
+            "RUN_ALL_MODELS": "true",
+            "MODEL_NAMES": "",
+            "CASE_NAMES": "",
+            "ATOMESH_SLURM_SUBMIT_RUNNER": "atomesh-cicd",
+            "ATOMESH_SLURM_ACCOUNT": "amd-atom",
+            "ATOMESH_SLURM_PARTITION": "amd-spur",
+            "ATOMESH_MODEL_ROOT": "/models",
+            "ATOMESH_LOG_ROOT": "/logs",
+            "ATOMESH_NODE_POOL": "pit2-p03-g01,pit2-p03-g03,pit2-p03-g07,pit2-p03-g42",
+            "ATOMESH_SINGLE_NODE": "auto",
+            "ATOMESH_1P1D_NODES": "",
+            "ATOMESH_2P1D_NODES": "",
+            "ATOMESH_PD_RANK_MAPPING_POLICY": "none",
+            "ATOMESH_IMAGE": "test-image",
+            "ATOMESH_BENCHMARK_CONCURRENCY": "",
+            "ATOMESH_EVAL_CONCURRENCY": "",
+            **overrides,
+        }
+        cells, output = run_matrix_step(self.script, env)
+        self.assertIn("has_matrix=true", output)
+        return cells
+
+    def test_nightly_and_mi350_daily_exclude_v4_weekly(self):
+        for event, schedule, runner in (
+            ("workflow_dispatch", "", "atomesh-cicd"),
+            ("schedule", "10 16 * * *", "atomesh-cicd-mi350"),
+        ):
+            with self.subTest(event=event, runner=runner):
+                cells = self.matrix(
+                    event=event,
+                    schedule=schedule,
+                    SUITE="nightly",
+                    ATOMESH_SLURM_SUBMIT_RUNNER=runner,
+                    ATOMESH_1P1D_NODES="n1,n2,n3,n4" if "mi350" in runner else "",
+                    ATOMESH_2P1D_NODES="n1,n2,n3,n4" if "mi350" in runner else "",
+                )
+                self.assertTrue(all(cell["model"] != MODEL for cell in cells))
+
+    def test_push_smoke_is_v4_1p1d_over_mooncake(self):
+        cells = self.matrix()
+        self.assertEqual([cell["name"] for cell in cells], ["ds-v4-1p1d-tp8-smoke"])
+        self.assertEqual(cells[0]["topology"], "1p1d")
+        self.assertEqual(
+            cells[0]["env"]["common"].get("KV_CONNECTOR", "mooncake"), "mooncake"
+        )
+
+    def test_manual_weekly_case_selection_preserves_256_threshold(self):
+        cells = self.matrix(
+            event="workflow_dispatch",
+            SUITE="weekly",
+            RUN_ALL_MODELS="false",
+            CASE_NAMES="ds-v4-0813-1p1d-dpa-tp8-dspark3-agentic-no-offload-c256",
+        )
+        self.assertEqual(len(cells), 1)
+        self.assertEqual(cells[0]["concurrency"], [256])
+        self.assertEqual(
+            cells[0]["env"]["common"]["ROUTER_BALANCE_ABS_THRESHOLD"], "40"
+        )
+
+    def test_manual_accuracy_is_eval_only_without_dpa_or_synthetic_al(self):
+        cells = self.matrix(
+            event="workflow_dispatch",
+            SUITE="accuracy",
+            RUN_ALL_MODELS="false",
+            MODEL_NAMES=MODEL,
+        )
+        self.assertEqual(len(cells), 1)
+        cell = cells[0]
+        self.assertTrue(cell["eval_only"])
+        self.assertTrue(cell["run_eval"])
+        self.assertEqual(cell["concurrency"], [16])
+        self.assertEqual(cell["server_args"]["spec_decode_acceptance_length"], "")
+        for role in ("prefill", "decode"):
+            self.assertEqual(cell["service"][role]["tp"], 8)
+            self.assertNotIn(
+                "--enable-dp-attention", cell["service"][role]["extra_args"]
+            )
+
+
+class V4AccuracyPhaseTest(unittest.TestCase):
+    def test_eval_phase_dispatch_and_server_args(self):
+        source = (SCRIPTS / "pd_server_atom.sh").read_text()
+        start = source.index("run_benchmark_and_eval() {")
+        dispatch = source[start : source.index("\n}\n", start) + 3]
+        start = source.index("spec_decode_acceptance_for_server=")
+        acceptance = source[
+            start : source.index(
+                'if [[ -n "${STATE_CHECKPOINT_INTERVAL_TOKENS}"', start
+            )
+        ]
+        script = acceptance + dispatch + """
+run_benchmark() { echo UNEXPECTED_BENCHMARK; }
+run_eval() { echo EVAL; }
+run_benchmark_and_eval
+printf 'ARG:%s\\n' "${server_common[@]}"
+"""
+        result = subprocess.run(
+            ["bash", "-eu", "-c", "server_common=()\n" + script],
+            env=dict(
+                os.environ,
+                ATOMESH_EXECUTION_PHASE="eval",
+                EVAL_TASK="gsm8k",
+                SPEC_DECODE_ACCEPTANCE_LENGTH="3.01",
+            ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        self.assertIn("\nEVAL\n", result.stdout)
+        self.assertNotIn("UNEXPECTED_BENCHMARK", result.stdout)
+        self.assertNotIn("--spec-decode-acceptance-length", result.stdout)
+        self.assertNotIn("3.01", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

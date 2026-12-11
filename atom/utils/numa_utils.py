@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""NUMA binding for GPU worker processes.
+
+Pin each GPU worker to the CPU cores and preferred memory of its GPU's local
+NUMA node: the node sysfs gives the PCI address HIP reports for the worker's
+device (``pci_topology.gpu_pci_bdf``). HIP numbers GPUs in KFD order, not in
+the PCI order system tools (amdsmi, rocm-smi, ``/sys/class/drm``) list them
+in, and its visible-device masks renumber them again, so the node is never
+derived from an ordinal. A GPU sysfs names no node for is left unbound, with
+the reason; an explicit per-device node list overrides the lookup.
+
+Public entry point: :func:`numa_bind_to_node`, called once at worker start.
+Knobs live in :mod:`atom.utils.envs` (``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``).
+"""
+
+import ctypes
+import logging
+import os
+from pathlib import Path
+
+from atom.utils import envs
+from atom.utils.pci_topology import PCI_SYSFS_ROOT, gpu_pci_bdf
+
+logger = logging.getLogger("atom")
+
+TASKS_DIR = Path("/proc/self/task")
+
+
+def _parse_cpulist(s: str) -> set[int]:
+    """Parse a sysfs cpulist string (e.g. ``"0-63,128-191"``) into a set."""
+    out: set[int] = set()
+    for part in s.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-")
+            out.update(range(int(a), int(b) + 1))
+        else:
+            out.add(int(part))
+    return out
+
+
+def _node_cpus(node: int) -> set[int]:
+    """CPUs belonging to NUMA ``node`` (kernel-reported, no topology guessing)."""
+    with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+        return _parse_cpulist(f.read())
+
+
+def pci_numa_node(bdf: str) -> int | None:
+    """The NUMA node sysfs gives PCI device ``bdf``; None where the platform
+    reports none (``-1``). Raises where sysfs cannot be read."""
+    path = PCI_SYSFS_ROOT / bdf / "numa_node"
+    try:
+        node = int(path.read_text())
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"cannot read the NUMA node of {bdf} ({path}): {e}") from e
+    return node if node >= 0 else None
+
+
+def _resolve_node(gpu_id: int) -> int | None:
+    """Explicit ``ATOM_NUMA_NODE`` wins; else the node of the GPU's PCI
+    address (``pci_numa_node``). None where the platform reports no node."""
+    explicit = [x for x in envs.ATOM_NUMA_NODE.split(",") if x.strip() != ""]
+    if explicit:
+        idx = gpu_id if gpu_id < len(explicit) else len(explicit) - 1
+        return int(explicit[idx])
+    return pci_numa_node(gpu_pci_bdf(gpu_id))
+
+
+def _bind_threads(cpus: set[int]) -> tuple[int, dict[int, OSError]]:
+    """Every thread of this process onto ``cpus``: those HIP started when the
+    device was read (``gpu_pci_bdf``) too; a later thread inherits the mask of
+    the thread that starts it. Each thread on its own: -> (threads bound,
+    thread id -> why for each one left unbound); a thread that exited
+    meanwhile is neither."""
+    bound, failed = 0, {}
+    for task in TASKS_DIR.iterdir():
+        tid = int(task.name)
+        try:
+            os.sched_setaffinity(tid, cpus)
+        except ProcessLookupError:
+            continue
+        except OSError as e:
+            failed[tid] = e
+        else:
+            bound += 1
+    return bound, failed
+
+
+def _set_preferred_memory(node: int) -> None:
+    """Best-effort memory binding via libnuma ``numa_set_preferred``.
+
+    If libnuma is absent, first-touch on the pinned CPUs still lands memory on
+    the local node, so this is an optimization, not a requirement.
+    """
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1")
+        if libnuma.numa_available() < 0:
+            return
+        libnuma.numa_set_preferred(ctypes.c_int(node))
+    except (OSError, AttributeError) as e:  # no libnuma, or not its symbols
+        logger.debug(f"numa_set_preferred({node}) skipped: {e}")
+
+
+def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
+    """Bind the current process to its GPU's NUMA-local cores and memory.
+
+    No-op unless ``ATOM_NUMA_BIND`` is enabled. ``gpu_id``: the device's
+    ordinal in this process (under its visible-device masks). Runs before any
+    large allocation so Linux first-touch places memory on the node; every
+    thread already running is bound, and later ones inherit the mask. The
+    node's CPUs are intersected with the current affinity so an existing
+    container cpuset is respected. A GPU the platform reports no node for is
+    left unbound (logged). Threads some of which could not be bound are
+    reported by id with the reason, the preferred memory set for the bound
+    ones; where none could be, or anything else fails, it warns and leaves
+    the worker unbound, its memory preference unset: binding is locality,
+    never correctness.
+    """
+    if not envs.ATOM_NUMA_BIND:
+        return
+    tag = f" ({label})" if label else ""
+    try:
+        node = _resolve_node(gpu_id)
+        if node is None:
+            logger.info(
+                f"NUMA bind{tag}: gpu={gpu_id} left unbound: the platform "
+                f"reports no NUMA node for it"
+            )
+            return
+        cpus = _node_cpus(node) & os.sched_getaffinity(0)
+        if not cpus:
+            raise RuntimeError(
+                f"NUMA node {node} has no CPUs allowed by the current affinity"
+            )
+        bound, failed = _bind_threads(cpus)
+        why = ", ".join(f"thread {tid}: {e}" for tid, e in sorted(failed.items()))
+        if not bound:
+            raise RuntimeError(f"no thread could be bound ({why})")
+        _set_preferred_memory(node)
+        if failed:
+            logger.warning(
+                f"NUMA bind{tag}: gpu={gpu_id} -> node {node} ({len(cpus)} cores) "
+                f"for {bound} threads, {len(failed)} left unbound: {why}"
+            )
+            return
+        logger.info(f"NUMA bind{tag}: gpu={gpu_id} -> node {node} ({len(cpus)} cores)")
+    except Exception as e:  # noqa: BLE001 -- binding is locality only
+        logger.warning(
+            f"NUMA bind{tag} failed for gpu {gpu_id}, left unbound: {e}. In "
+            f"docker add --cap-add SYS_NICE, or set ATOM_NUMA_NODE explicitly."
+        )

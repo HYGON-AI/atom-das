@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Prefill Context Parallel (PCP) helpers for DeepSeek-V4.
+
+PCP splits the prefill token sequence across the PCP process group (an
+independent parallel dimension, world = tp x pcp). Only the prefill query
+side is sharded; each rank keeps the full KV (full-KV scheme), so decode is
+unchanged. Load balancing uses round-robin splitting:
+`token_idx % pcp_size == pcp_rank`.
+
+Ported from SGLang's DSA round-robin CP path
+(`layers/attention/dsa/utils.py:dsa_cp_round_robin_split_data` and
+`layers/utils/cp_utils.py:cp_all_gather_rerange_output`).
+"""
+
+import logging
+from typing import NamedTuple
+
+import numpy as np
+import torch
+from aiter.dist.parallel_state import (
+    get_pcp_group,
+    get_prefill_context_model_parallel_rank,
+    get_prefill_context_model_parallel_world_size,
+)
+
+from atom.distributed.comm_utils import gather_rows
+from atom.distributed.ulysses_sp import sp_is_enabled
+from atom.utils.tbo.ubatch_splitting import UBatchSlice
+
+
+class PcpBalGroup(NamedTuple):
+    """One request group for PCP+TBO request-boundary split prefill.
+
+    A prefill batch is split into request groups at request boundaries (never
+    inside a sequence); each group is processed as an independent non-TBO PCP
+    mini-batch (padded to a pcp multiple, round-robin striped, reindexed on its
+    own). Consumed by ModelRunner.run_model (per-group stripe / restore) and the
+    attn builder's `_finish_pcp_group` (slice + reindex).
+    """
+
+    req_start: int  # first request index of this group (inclusive)
+    req_stop: int  # last request index of this group (exclusive)
+    tok_start: int  # global token offset of the group's first token
+    tok_end: int  # global token offset past the group's last REAL token
+    pad_total: (
+        int  # tok count padded to a pcp multiple = pcp_pad_len(tok_end-tok_start, pcp)
+    )
+
+
+logger = logging.getLogger("atom")
+
+
+def get_pcp_world_size() -> int:
+    return get_prefill_context_model_parallel_world_size()
+
+
+def get_pcp_rank() -> int:
+    return get_prefill_context_model_parallel_rank()
+
+
+def pcp_is_enabled() -> bool:
+    # Ulysses SP borrows the PCP process group; it is not PCP.
+    return get_pcp_world_size() > 1 and not sp_is_enabled()
+
+
+def pcp_pad_len(
+    total_tokens: int,
+    pcp_size: int | None = None,
+    multiple: int = 1,
+) -> int:
+    """Padded token count so the global sequence is divisible by pcp_size * multiple.
+
+    Round-robin split requires the global token count to be divisible by pcp_size
+    (see SGLang `can_dsa_cp_split` assert / HIP `apply_cp_reindex`). `multiple` is
+    an extra factor applied on top of pcp_size when the sequence must additionally
+    be evenly divisible by some multiplier. Returns the padded length
+    (>= total_tokens); callers pad per-token tensors to this length with dummy
+    tokens (KV length 0) before splitting.
+
+    """
+    if pcp_size is None:
+        pcp_size = get_pcp_world_size()
+    divisor = pcp_size * max(multiple, 1)
+    if divisor <= 1:
+        return total_tokens
+    rem = total_tokens % divisor
+    if rem == 0:
+        return total_tokens
+    return total_tokens + (divisor - rem)
+
+
+def cut_pcp_prefill_ubatches(
+    num_scheduled_tokens: np.ndarray, num_reqs: int, pcp_size: int
+) -> tuple[tuple[UBatchSlice, ...], tuple[PcpBalGroup, ...]]:
+    """A PCP prefill's two TBO micro-batches, split at a request boundary
+    near the token midpoint.
+
+    Each group is an independent "non-TBO PCP mini-batch": padded to a pcp
+    multiple and round-robin striped as a whole, so every sequence stays intact
+    in one group. The slices' tokens are in the LOCAL concat space
+    [g0_local | g1_local] the runner's per-group stripe produces; the groups
+    carry the global token ranges the attention builder slices and reindexes.
+    """
+    per_req = np.asarray(num_scheduled_tokens[:num_reqs], dtype=np.int64)
+    total_tok = int(per_req.sum())
+    cum = np.cumsum(per_req)
+    # The request boundary whose cumulative token count is closest to half.
+    split_idx = int(np.searchsorted(cum, total_tok // 2, side="left")) + 1
+    split_idx = max(1, min(split_idx, num_reqs - 1))
+    b0 = int(cum[split_idx - 1])
+    h0 = pcp_pad_len(b0, pcp_size)
+    h1 = pcp_pad_len(total_tok - b0, pcp_size)
+    l0 = h0 // pcp_size
+    l1 = h1 // pcp_size
+    slices = (
+        UBatchSlice(request_slice=slice(0, split_idx), token_slice=slice(0, l0)),
+        UBatchSlice(
+            request_slice=slice(split_idx, num_reqs),
+            token_slice=slice(l0, l0 + l1),
+        ),
+    )
+    groups = (
+        PcpBalGroup(0, split_idx, 0, b0, h0),
+        PcpBalGroup(split_idx, num_reqs, b0, total_tok, h1),
+    )
+    return slices, groups
+
+
+def pcp_round_robin_split(
+    input_: torch.Tensor, pcp_size: int | None = None, pcp_rank: int | None = None
+) -> torch.Tensor:
+    """Take this rank's round-robin shard along dim 0.
+
+    Selects rows `[pcp_rank, pcp_rank + pcp_size, pcp_rank + 2*pcp_size, ...]`.
+    Requires `input_.shape[0] % pcp_size == 0` (pad upstream via pcp_pad_len).
+
+    Mirrors SGLang `dsa_cp_round_robin_split_data`:
+        input_.view(-1, pcp_size, *rest)[:, pcp_rank]
+    """
+    if pcp_size is None:
+        pcp_size = get_pcp_world_size()
+    if pcp_size <= 1:
+        return input_
+    if pcp_rank is None:
+        pcp_rank = get_pcp_rank()
+    # Divisibility by pcp_size is guaranteed upstream by pcp_pad_len (callers
+    # pad before splitting); the view below would error if violated.
+    rest = tuple(input_.shape[1:])
+    # Not `.contiguous()`: a one-row shard counts as contiguous while its row
+    # stride is still pcp_size, which kernels that check strides reject (aiter's
+    # cached-positions RoPE).
+    return input_.view(-1, pcp_size, *rest)[:, pcp_rank].clone(
+        memory_format=torch.contiguous_format
+    )
+
+
+def pcp_allgather_rerange(
+    input_: torch.Tensor, pcp_size: int | None = None
+) -> torch.Tensor:
+    """All-gather round-robin shards along dim 0 and restore original token order.
+
+    Each rank holds `[L, *rest]` (its round-robin shard). After all-gather the
+    naive layout is rank-major `[rank0_rows, rank1_rows, ...]`; the round-robin
+    interleave is restored by `view(pcp, L, *rest).transpose(0, 1)` so that
+    output[t] == global token t.
+
+    Mirrors SGLang `cp_all_gather_rerange_output` (round-robin branch).
+    Gathers that are issued together should go through
+    `pcp_allgather_rerange_many` as one collective.
+    """
+    return pcp_allgather_rerange_many([input_], pcp_size)[0]
+
+
+def pcp_allgather_rerange_many(
+    inputs: list[torch.Tensor], pcp_size: int | None = None
+) -> list[torch.Tensor]:
+    """`pcp_allgather_rerange` of every tensor in `inputs` (same row count) in
+    one grouped collective."""
+    if pcp_size is None:
+        pcp_size = get_pcp_world_size()
+    if pcp_size <= 1:
+        return list(inputs)
+    assert all(t.shape[0] == inputs[0].shape[0] for t in inputs), [
+        t.shape[0] for t in inputs
+    ]
+    comm = get_pcp_group().device_communicator
+    gathered = gather_rows(
+        lambda ts: comm.all_gatherv(ts, dim=0), [t.contiguous() for t in inputs]
+    )
+    return [_rerange(g, pcp_size, t.shape[0]) for g, t in zip(gathered, inputs)]
+
+
+def _rerange(gathered: torch.Tensor, pcp_size: int, local_len: int) -> torch.Tensor:
+    # rank-major [pcp, L, *rest] -> transpose -> token-major [L, pcp, *rest]
+    # -> flatten to [L*pcp, *rest] == original global order.
+    rest = tuple(gathered.shape[1:])
+    return (
+        gathered.view(pcp_size, local_len, *rest)
+        .transpose(0, 1)
+        .reshape(pcp_size * local_len, *rest)
+    )
+
+
+# ==== MoE-path PCP collectives (rank-major gather + reduce_scatter) ====
+# Rank-major all_gather + reduce_scatter are a mutually-inverse pair:
+#   - gather (1/W -> full): all_gather(dim=0) concats rank-major, so rank r's
+#     1/W stripe lands at rows [r*L:(r+1)*L]. MoE is per-token so the rank-major
+#     (not global) order is fine.
+#   - reduce_scatter (full partial-sum -> 1/W): sums the pcp-half across ranks
+#     AND scatters dim0 back so rank r receives the summed chunk r == its own
+#     original stripe tokens. No rerange/slice needed.
+
+
+def pcp_reduce_scatter(
+    input_: torch.Tensor, pcp_size: int | None = None
+) -> torch.Tensor:
+    """Sum the pcp-half across ranks and scatter dim0 back to this rank's 1/W
+    stripe via a plain reduce_scatter (dim=0). Inverse of the rank-major gather
+    (FusedMoE._run_experts gathers its routed rows that way)."""
+    if pcp_size is None:
+        pcp_size = get_pcp_world_size()
+    if pcp_size <= 1:
+        return input_
+    return get_pcp_group().reduce_scatter(input_.contiguous(), dim=0)
+
+
+def pcp_all_reduce(input_: torch.Tensor, pcp_size: int | None = None) -> torch.Tensor:
+    """All-reduce (sum) over the PCP group, no token reshaping. DECODE path:
+    tokens are pcp-redundant (every rank holds the same full batch), so just sum
+    the pcp-half of the intermediate that combine_outputs' tp all_reduce missed.
+    Uses aiter's compile-safe custom-op all_reduce.
+    """
+    if pcp_size is None:
+        pcp_size = get_pcp_world_size()
+    if pcp_size <= 1:
+        return input_
+    return get_pcp_group().all_reduce(input_)
+
+
+def pcp_round_robin_query_indices(
+    n_global_q: int, pcp_size: int | None = None, pcp_rank: int | None = None
+) -> torch.Tensor:
+    """Global query indices owned by this rank under round-robin split.
+
+    Returns `[pcp_rank, pcp_rank+pcp_size, ...]` clipped to `< n_global_q`.
+    `n_global_q` should already be padded to a multiple of pcp_size for the
+    paddingless fast path; if not, the tail rank simply gets fewer queries.
+    """
+    if pcp_size is None:
+        pcp_size = get_pcp_world_size()
+    if pcp_rank is None:
+        pcp_rank = get_pcp_rank()
+    # Returns a CPU LongTensor of owned global query positions.
+    return torch.arange(pcp_rank, n_global_q, pcp_size, dtype=torch.long)
+
+
+def pcp_owned_rows_by_request(
+    cu_seqlens_q: np.ndarray, first: int, stride: int, owned: int
+) -> np.ndarray:
+    """Starts of the rows a PCP rank owns (`first`, `first + stride`, ...,
+    `owned` of them) grouped by request (`cu_seqlens_q`). Padding rows join
+    the last request's group: one group per `block_tables` row, and at
+    position 0 they read no key."""
+    cu = np.asarray(cu_seqlens_q, dtype=np.int64)
+    below = (np.maximum(cu - first, 0) + stride - 1) // stride
+    starts = below - below[0]
+    starts[-1] = owned
+    return starts.astype(np.int32)
+
+
+def pcp_pad_dense(t: torch.Tensor, n_pad: int) -> torch.Tensor:
+    """Pad a dense per-token tensor `[T, ...]` to `[T+n_pad, ...]` with zeros."""
+    if n_pad <= 0:
+        return t
+    return torch.cat([t, t.new_zeros(n_pad, *t.shape[1:])], dim=0)
