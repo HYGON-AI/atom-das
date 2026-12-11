@@ -104,11 +104,12 @@ def install(force: bool = False) -> dict[str, list[str]]:
     attn_fixes = attention_adapter.install()
     topk_fixes = topk_adapter.install()
 
-    from adapter.atom_adapter import h2d, moe_layout, qsa_split
+    from adapter.atom_adapter import h2d, moe_layout, qsa_split, qwen4_batch
 
     h2d_fixes = h2d.install()
     moe_fixes = moe_layout.install()
     qsa_fixes = qsa_split.install()
+    qwen4_batch_fixes = qwen4_batch.install()
     jit_fixes = jit_compat.install()
     gemm_fixes = tuned_gemm_compat.install()
     finder_added = finder.install()
@@ -125,6 +126,7 @@ def install(force: bool = False) -> dict[str, list[str]]:
     summary["atom_h2d"] = h2d_fixes
     summary["atom_moe"] = moe_fixes
     summary["atom_qsa"] = qsa_fixes
+    summary["atom_qwen4_batch"] = qwen4_batch_fixes
     summary["jit"] = jit_fixes
     summary["tuned_gemm"] = gemm_fixes
     summary["finder"] = [str(finder_added)]
