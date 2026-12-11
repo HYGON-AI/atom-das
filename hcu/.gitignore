@@ -1,0 +1,8 @@
+# hcu/ is the adapter layer; the ATOM tree at the repository root is upstream
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+matrix/results/*.json
+!matrix/results/.gitkeep
