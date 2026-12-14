@@ -110,7 +110,7 @@ RUN echo "=== Aiter version BEFORE uninstall ===" && pip show amd-aiter || true 
     pip uninstall -y amd-aiter || true && \
     rm -rf /app/aiter-test && \
     AITER_WHL="$(ls -t /tmp/aiter-whl/amd_aiter*.whl 2>/dev/null | head -1)" && \
-    if [ -z "${AITER_WHL}" ]; then echo "ERROR: No amd_aiter wheel found under /tmp/aiter-whl"; ls -la /tmp/aiter-whl || true; exit 1; fi && \
+    if [ -z "${AITER_WHL}" ]; then echo "ERROR: No AITER wheel found under /tmp/aiter-whl"; ls -la /tmp/aiter-whl || true; exit 1; fi && \
     pip install "${AITER_WHL}" && \
     rm -rf /tmp/aiter-whl
 RUN echo "=== ATOM version BEFORE uninstall ===" && pip show atom || true && \

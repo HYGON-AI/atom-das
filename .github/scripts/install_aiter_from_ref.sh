@@ -16,7 +16,7 @@ docker exec \
     echo "=== AITER version BEFORE reinstall ==="
     python3 -m pip show amd-aiter || true
 
-    echo "=== Reinstalling amd-aiter from ROCm/aiter ref: ${AITER_GIT_REF} ==="
+    echo "=== Reinstalling AITER from ROCm/aiter ref: ${AITER_GIT_REF} ==="
     python3 -m pip uninstall -y amd-aiter || true
     python3 -m pip install --upgrade "pybind11>=3.0.1"
     python3 -m pip show pybind11

@@ -8,11 +8,11 @@ AITER_WHL_DIR="${AITER_WHL_DIR:-/tmp/aiter-whl}"
 shopt -s nullglob
 wheels=("$AITER_WHL_DIR"/amd_aiter*.whl)
 if [ "${#wheels[@]}" -ne 1 ]; then
-  echo "ERROR: Expected exactly one amd_aiter wheel in $AITER_WHL_DIR" >&2
+  echo "ERROR: Expected exactly one AITER wheel in $AITER_WHL_DIR" >&2
   exit 1
 fi
 WHL_NAME=$(basename "${wheels[0]}")
-echo "Copying AITER wheel: $WHL_NAME"
+echo "Copying AITER wheel: ${WHL_NAME/#amd_aiter/aiter}"
 docker cp "${wheels[0]}" "$CONTAINER_NAME:/tmp/$WHL_NAME"
 docker exec "$CONTAINER_NAME" bash -lc '
   set -euo pipefail
@@ -29,6 +29,6 @@ expected = Path(distribution.locate_file("aiter/__init__.py")).resolve()
 actual = Path(aiter.__file__).resolve()
 if actual != expected:
     raise SystemExit(f"AITER imports from {actual}, expected installed wheel at {expected}")
-print(f"Using amd-aiter {distribution.version} from {actual}")
+print(f"Using AITER {distribution.version} from {actual}")
 PY
 ' -- "/tmp/$WHL_NAME"

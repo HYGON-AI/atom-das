@@ -160,7 +160,7 @@ download_from_s3_manifest() {
   fi
 
   if [[ "$wheel_name" == *cp* ]] && [[ "$wheel_name" != *${ATOM_PYTHON_TAG}* ]]; then
-    echo "WARNING: wheel $wheel_name does not match target Python ${ATOM_PYTHON_TAG}"
+    echo "WARNING: wheel ${wheel_name//amd_aiter/aiter} does not match target Python ${ATOM_PYTHON_TAG}"
     return 1
   fi
 
@@ -181,11 +181,11 @@ download_from_s3_manifest() {
   echo "Selected latest main wheel manifest: $S3_MAIN_MANIFEST_URL"
   echo "Manifest timestamp: $manifest_timestamp"
   echo "Manifest commit: $manifest_commit"
-  echo "Manifest wheel: $wheel_name"
-  echo "Downloading manifest-selected wheel: $resolved_wheel_url"
+  echo "Manifest wheel: ${wheel_name//amd_aiter/aiter}"
+  echo "Downloading manifest-selected wheel: ${resolved_wheel_url//amd_aiter/aiter}"
   curl_with_retry "$resolved_wheel_url" -o "$AITER_WHEEL_OUTPUT_DIR/$wheel_name" || return 1
   WHEEL_URL="$resolved_wheel_url"
-  echo "Downloaded wheel from manifest: $AITER_WHEEL_OUTPUT_DIR/$wheel_name"
+  echo "Downloaded wheel from manifest: $AITER_WHEEL_OUTPUT_DIR/${wheel_name//amd_aiter/aiter}"
 
   rm -f "$manifest_file"
   trap - RETURN
@@ -212,7 +212,7 @@ download_from_artifact() {
     ls -la "$AITER_WHEEL_OUTPUT_DIR"/ || true
     return 1
   fi
-  echo "Downloaded artifact-selected wheel: $fallback_wheel"
+  echo "Downloaded artifact-selected wheel: ${fallback_wheel//amd_aiter/aiter}"
 }
 
 find_workflow_artifact() {
@@ -258,7 +258,7 @@ download_from_workflow_artifact() {
     ls -la "$AITER_WHEEL_OUTPUT_DIR"/ || true
     return 1
   fi
-  echo "Downloaded workflow artifact-selected wheel: $workflow_wheel"
+  echo "Downloaded workflow artifact-selected wheel: ${workflow_wheel//amd_aiter/aiter}"
 }
 
 case "$AITER_WHEEL_DOWNLOAD_MODE" in
@@ -282,16 +282,16 @@ esac
 
 AITER_WHL=$(selected_wheel)
 if [ -z "$AITER_WHL" ]; then
-  echo "ERROR: No amd_aiter wheel available in $AITER_WHEEL_OUTPUT_DIR"
+  echo "ERROR: No AITER wheel available in $AITER_WHEEL_OUTPUT_DIR"
   ls -la "$AITER_WHEEL_OUTPUT_DIR"/ || true
   exit 1
 fi
 if [[ "$(basename "$AITER_WHL")" != *${ATOM_PYTHON_TAG}* ]]; then
-  echo "ERROR: selected wheel $AITER_WHL does not match target Python ${ATOM_PYTHON_TAG}"
+  echo "ERROR: selected wheel ${AITER_WHL//amd_aiter/aiter} does not match target Python ${ATOM_PYTHON_TAG}"
   exit 1
 fi
 
-echo "Selected wheel: $AITER_WHL"
+echo "Selected wheel: ${AITER_WHL//amd_aiter/aiter}"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   echo "aiter_wheel_url=${WHEEL_URL}" >> "$GITHUB_OUTPUT"
   echo "aiter_artifact_id=${ARTIFACT_ID}" >> "$GITHUB_OUTPUT"

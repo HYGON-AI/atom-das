@@ -443,6 +443,6 @@ end=$(date +%s)
 end_fmt=$(date +%Y-%m-%d\ %r)
 echo "ENDING LLAMA2 FINETUNE AT ${end_fmt}"
 result=$(( end - start ))
-echo "RESULT,LLM_FINETUNING,,${result},AMD,${start_fmt}"
+echo "RESULT,LLM_FINETUNING,,${result},HCU,${start_fmt}"
 
 exit 0

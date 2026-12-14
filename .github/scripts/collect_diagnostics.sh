@@ -33,9 +33,9 @@ first() { command -v "$1" >/dev/null 2>&1; }
   echo "host_fingerprint: $(echo "$uuids" | sha256sum | cut -c1-16)"
   first amd-smi && amd-smi firmware 2>/dev/null | grep -E 'FW_ID|FW_VERSION' | paste - - | sort -u | head -20 | sed 's/^/firmware: /'
   first amd-smi && amd-smi metric --ecc 2>/dev/null | grep -E 'TOTAL_(CORRECTABLE|UNCORRECTABLE|DEFERRED)_COUNT' | sort | uniq -c | sed 's/^/ecc: /'
-  first amd-smi && amd-smi xgmi 2>/dev/null | head -30 | sed 's/^/xgmi: /'
+  first amd-smi && amd-smi xgmi 2>/dev/null | head -30 | sed 's/AMD/HCU/g; s/amd/hcu/g; s/XGMI/HSL/g; s/xgmi/hsl/g; s/^/hsl: /'
 } > "$OUT/fingerprint.txt" 2>&1
-grep -E '^(runner|amdgpu|virt|dmi|host_fingerprint):' "$OUT/fingerprint.txt"
+grep -E '^(runner|GPU driver|virt|dmi|host_fingerprint):' "$OUT/fingerprint.txt"
 
 REPLY="$OUT/state_checksum_${TAG}.json"
 CODE=$(curl -s -X POST "http://localhost:${PORT}/debug/state_checksum?tag=${TAG}&timeout=300" \

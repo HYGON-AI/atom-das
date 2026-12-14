@@ -340,6 +340,6 @@ end_fmt=$(date +%Y-%m-%d\ %r)
 echo "ENDING TIMING RUN AT ${end_fmt}"
 result=$(( end - start ))
 result_name="LLM_PRETRAINING"
-echo "RESULT,${result_name},,${result},AMD,${start_fmt}"
+echo "RESULT,${result_name},,${result},HCU,${start_fmt}"
 
 exit 0
