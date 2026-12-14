@@ -4,6 +4,9 @@ This [Apache-2.0](LICENSE) adaptation layer runs the ATOM tree at the repository
 root with AITER as shipped on Hygon HCU (DTK/HIP). See the
 [third-party notices](../THIRD_PARTY_NOTICES.md) for changes to upstream files.
 
+For HCU changes, see the [ATOM HCU development guide (中文)](../skills/hcu-atom-dev/SKILL.md)
+for hook placement, regression tests and accuracy triage.
+
 ## How it works
 
 ATOM imports `aiter` at module scope in 228 files, and several of those imports
