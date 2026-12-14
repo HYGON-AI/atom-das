@@ -37,6 +37,9 @@ a `.pth` hook is the only place that covers every interpreter in the container.
 4. **Observable.** `aiter.__atom_compat_added__` lists exactly what was
    injected, per category.
 
+See the [Qwen4-35B W8A8 runbook](docs/runbooks/qwen4-w8a8.md) for the
+opt-in INT8 PLE and MTP deployment on a single gfx936 card.
+
 ## Quick start
 
 The scripts need the interpreter ATOM itself runs on (3.10+; the container has

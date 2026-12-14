@@ -21,7 +21,8 @@ The cost is real and is not hidden: with one split, each (token, head) program
 walks the whole row range instead of a slice of it. Prefill throughput will be
 below what the split-K kernel gives; ``ATOM_QSA_KV_SPLITS=<n>`` opts back into
 the heuristic once the aiter kernel is ported (and will fail loudly until then,
-which is the intended signal).
+which is the intended signal). The opt-in TP1 W8A8 path has its own
+FlyDSL reduction for the portable sparse kernel.
 """
 
 from __future__ import annotations
@@ -38,6 +39,21 @@ def _patch(module) -> str | None:
     heuristic = getattr(module, "_kv_splits_heuristic", None)
     if heuristic is None or getattr(heuristic, "__atom_compat__", False):
         return None
+    if (
+        os.environ.get("ATOM_HCU_QWEN4_W8A8") == "1"
+        and os.environ.get("ATOM_HCU_QWEN4_FLYDSL_QSA") == "1"
+    ):
+        from .qsa_flydsl import reduce_split_k
+
+        def splits(T, kv_heads, topk, *args, **kwargs):
+            if T in (1, 4) and kv_heads == 2 and topk >= 512:
+                return 64 if T == 1 else 16
+            return 1
+
+        splits.__atom_compat__ = True
+        module.reduce_split_k = reduce_split_k
+        module._kv_splits_heuristic = splits
+        return "Qwen4 W8A8: FlyDSL sparse GQA reduce for 1/4 rows on gfx936"
     if os.environ.get(_ENV):
         return None  # the caller asked for the heuristic; leave it alone
 
