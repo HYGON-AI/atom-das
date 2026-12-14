@@ -23,7 +23,7 @@ first() { command -v "$1" >/dev/null 2>&1; }
   echo "hostname: $(hostname)"
   echo "kernel: $(uname -r)"
   echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
-  echo "amdgpu: $(cat /sys/module/amdgpu/version 2>/dev/null)"
+  echo "GPU driver: $(cat /sys/module/amdgpu/version 2>/dev/null)"
   echo "numa_balancing: $(cat /proc/sys/kernel/numa_balancing 2>/dev/null)"
   echo "dmi: $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null) / $(cat /sys/class/dmi/id/product_name 2>/dev/null)"
   echo "virt: $(first systemd-detect-virt && systemd-detect-virt 2>/dev/null || echo n/a)"

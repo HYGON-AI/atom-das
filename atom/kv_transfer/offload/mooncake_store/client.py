@@ -221,7 +221,7 @@ class MooncakeStoreClient:
             raise RuntimeError(
                 f"Mooncake Store could not register {int(nbytes)} bytes at "
                 f"{int(ptr):#x} ({describe(rc)}) on {self.rdma_devices or 'tcp'}. "
-                "HBM needs amdgpu peer memory (MOONCAKE_DISABLE_HIP_DMABUF=1 "
+                "HBM needs GPU peer memory (MOONCAKE_DISABLE_HIP_DMABUF=1 "
                 "without dmabuf support); MC_MAX_MR_SIZE splits large buffers into "
                 "several MRs."
             )

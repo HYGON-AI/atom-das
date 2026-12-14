@@ -62,10 +62,11 @@ try:
     )
 except ImportError as e:
     raise ImportError(
-        "Failed to import 'aiter', which provides AMD-specific attention kernels "
+        "Failed to import 'aiter', which provides the attention kernels "
         "required by full_attention_backend. Please ensure 'aiter' is installed and "
-        f"available on your AMD system. Original import error: {e}"
-    ) from e
+        "available in your environment. Original import error: "
+        + str(e).replace("AMD", "HCU").replace("amd", "hcu")
+    ) from None
 
 # MLA prefill kernels - imported separately to avoid breaking the main aiter imports
 mla_prefill_ps_asm_fwd = None

@@ -43,13 +43,13 @@ if [ -z "${MEGATRON_ROOT:-}" ]; then
         MEGATRON_ROOT="${_candidate}"
     else
         echo "ERROR: MEGATRON_ROOT is not set and could not be auto-detected."
-        echo "  export MEGATRON_ROOT=/path/to/Megatron-LM-AMD"
+        echo "  export MEGATRON_ROOT=/path/to/Megatron-LM-das"
         exit 1
     fi
 fi
 
 if [ ! -f "${MEGATRON_ROOT}/tools/checkpoint/convert.py" ]; then
-    echo "ERROR: MEGATRON_ROOT=${MEGATRON_ROOT} does not look like a Megatron-LM-AMD directory."
+    echo "ERROR: MEGATRON_ROOT=${MEGATRON_ROOT//Megatron-LM-AMD/Megatron-LM-das} does not look like a Megatron-LM-das directory."
     echo "  Expected to find tools/checkpoint/convert.py in that directory."
     exit 1
 fi
@@ -70,9 +70,9 @@ MEGATRON_CKPT=${MEGATRON_CKPT:-"/results/megatron_ckpt"}
 DATA_DIR=${DATA_DIR:-"/data"}
 
 echo "============================================================"
-echo " LLaMA2 SFT Preparation (Megatron-LM-AMD)"
+echo " LLaMA2 SFT Preparation (Megatron-LM-das)"
 echo "============================================================"
-echo " MEGATRON_ROOT: ${MEGATRON_ROOT}"
+echo " MEGATRON_ROOT: ${MEGATRON_ROOT//Megatron-LM-AMD/Megatron-LM-das}"
 echo " Model:        ${MODEL_NAME} (${MODEL_SIZE})"
 echo " TP:           ${TP}"
 echo " HF dir:       ${HF_MODEL_DIR}"

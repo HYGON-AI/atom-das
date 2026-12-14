@@ -87,7 +87,7 @@ fmt_row "Mem utilization fraction" "${L_MEM_FRAC:-N/A}" "N/A"
 fmt_header "CONFIGURATION"
 fmt_row "Tensor Parallelism" "${L_TP:-N/A}" "1"
 fmt_row "Sequence Parallelism" "${L_SP:-N/A}" "False"
-fmt_row "Framework" "Megatron-LM-AMD + Lumen" "NeMo + TransformerEngine"
+fmt_row "Framework" "Megatron-LM-das + Lumen" "NeMo + TransformerEngine"
 
 echo ""
 echo "FP8 Config (Lumen):"

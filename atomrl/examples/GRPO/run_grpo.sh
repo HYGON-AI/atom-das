@@ -29,7 +29,7 @@ if [ ! -f "$LUMEN_DIR/lumen/config.py" ]; then
   LUMEN_DIR="$ATOMRL_DIR/lumen"
 fi
 if [ ! -d "$AITER_DIR/aiter" ]; then
-  echo "AITER not found; install amd-aiter or set AITER_DIR to an official ROCm/aiter checkout" >&2
+  echo "AITER not found; set AITER_DIR to a checkout of https://github.com/HYGON-AI/aiter-das" >&2
   exit 1
 fi
 if [ ! -f "$ATOM_DIR/atom/rollout/async_engine.py" ]; then

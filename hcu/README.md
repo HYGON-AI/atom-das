@@ -1,8 +1,8 @@
 # hcu — the HCU adaptation layer
 
-This directory is the only part of `atom-das` that differs from upstream ATOM.
-It makes the ATOM tree at the repository root import and run against AITER as
-shipped on Hygon HCU (DTK/HIP), without editing a single upstream file.
+This [Apache-2.0](LICENSE) adaptation layer runs the ATOM tree at the repository
+root with AITER as shipped on Hygon HCU (DTK/HIP). See the
+[third-party notices](../THIRD_PARTY_NOTICES.md) for changes to upstream files.
 
 ## How it works
 

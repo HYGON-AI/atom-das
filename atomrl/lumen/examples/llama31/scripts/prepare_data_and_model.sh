@@ -61,7 +61,7 @@ if [ "${BACKEND}" = "megatron" ]; then
         else
             echo "WARNING: MEGATRON_ROOT is not set and could not be auto-detected."
             echo "  Checkpoint conversion will be skipped."
-            echo "  Set: export MEGATRON_ROOT=/path/to/Megatron-LM-AMD"
+            echo "  Set: export MEGATRON_ROOT=/path/to/Megatron-LM-das"
             MEGATRON_ROOT=""
         fi
     fi

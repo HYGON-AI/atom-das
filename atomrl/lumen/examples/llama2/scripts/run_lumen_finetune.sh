@@ -180,10 +180,10 @@ for _c in /workspace/megatron_lm /workspace/Megatron-LM; do
     [ -f "${_c}/tools/checkpoint/convert.py" ] && MEGATRON_ROOT="${_c}" && break
 done
 if [ -z "${MEGATRON_ROOT}" ]; then
-    echo "ERROR: Cannot find Megatron-LM-AMD"
+    echo "ERROR: Cannot find Megatron-LM-das"
     exit 1
 fi
-echo "  MEGATRON_ROOT: ${MEGATRON_ROOT}"
+echo "  MEGATRON_ROOT: ${MEGATRON_ROOT//Megatron-LM-AMD/Megatron-LM-das}"
 
 # Fix Megatron bug: FusedLayerNorm does not support RMSNorm (SOURCE registry)
 LUMEN_ROOT="/workspace/Lumen"

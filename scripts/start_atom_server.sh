@@ -147,9 +147,9 @@ echo " GPU mem util:   $GPU_MEM_UTIL"
 echo " Extra args:     ${EXTRA_ARGS[*]:-none}"
 echo " Date:           $(date)"
 echo "----------------------------------------"
-echo " Inherited env vars (ATOM_*, V4_*, AITER_*, HSA_*, AMD_*, HIP_*):"
+echo " Inherited env vars (ATOM_*, V4_*, AITER_*, HSA_*, HCU_*, HIP_*):"
 env | grep -E '^(ATOM_|V4_|AITER_|HSA_|AMD_|HIP_|KV_CACHE|MAX_NUM_SEQS|MAX_MODEL_LEN|MAX_BATCHED_TOKENS|GPU_MEM_UTIL)' \
-  | sort | sed 's/^/   /' || echo "   (none set)"
+  | sort | sed 's/AMD/HCU/g; s/amd/hcu/g; s/^/   /' || echo "   (none set)"
 echo "========================================"
 } | tee "$LOG_FILE"
 

@@ -1068,7 +1068,7 @@ def test_client_setup_and_registration_failures_name_the_cause(cluster):
     cluster.setup_rc = 0
     client = _client()
     client._store.register_rc = store_client.INVALID_PARAMS
-    with pytest.raises(RuntimeError, match="HBM needs amdgpu peer memory"):
+    with pytest.raises(RuntimeError, match="HBM needs GPU peer memory"):
         client.register(0x1000, 4096)
 
 

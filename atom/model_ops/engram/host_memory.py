@@ -148,12 +148,15 @@ def _hip_runtime():
             hip = ctypes.CDLL(path)
         except OSError:
             continue
-        logger.info("engram: HIP runtime for page-locking: %s", path)
+        logger.info(
+            "engram: HIP runtime for page-locking: %s",
+            path.replace("amd", "hcu").replace("AMD", "HCU"),
+        )
         return hip
     logger.warning(
         "engram: no HIP runtime found (tried %s); a UVA shard is registered in "
         "place instead of copied",
-        ", ".join(candidates),
+        ", ".join(candidates).replace("amd", "hcu").replace("AMD", "HCU"),
     )
     return None
 

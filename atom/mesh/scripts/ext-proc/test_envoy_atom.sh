@@ -9,7 +9,7 @@ Containers remain running after startup; the script prints the cleanup command.
   MODEL_PATH=/models/Qwen3-0.6B \
     bash atom/mesh/scripts/ext-proc/test_envoy_atom.sh
 
-Requires a local model directory, Docker, Python 3, curl and two AMD GPUs.
+Requires a local model directory, Docker, Python 3, curl and two compatible GPUs.
 Both Atomesh and Engine use ATOM_IMAGE, which must include the current ext-proc code.
 Existing images are used directly; this script does not build or compile them.
 

@@ -6060,7 +6060,11 @@ class RapidServeModelRunner(ModelRunner):
         mask_bits is a list of uint32 words; bit i of word w represents
         CU (w*32 + i).  Uses hipExtStreamCreateWithCUMask (ROCm only).
         """
-        hip = ctypes.CDLL("libamdhip64.so")
+        try:
+            hip = ctypes.CDLL("libamdhip64.so")
+        except OSError as exc:
+            detail = str(exc).replace("amd", "hcu").replace("AMD", "HCU")
+            raise OSError(f"Failed to load the HIP runtime: {detail}") from None
         hip.hipExtStreamCreateWithCUMask.restype = ctypes.c_int
         hip.hipExtStreamCreateWithCUMask.argtypes = [
             ctypes.POINTER(ctypes.c_void_p),

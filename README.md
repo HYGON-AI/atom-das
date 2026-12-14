@@ -7,6 +7,19 @@
 
 </div>
 
+## ATOM-DAS for Hygon HCU
+
+Modified by Hygon Information Technology Co., Ltd.
+
+- Upstream repository: [ROCm/ATOM](https://github.com/ROCm/ATOM)
+- Upstream branch: `main`
+- Upstream commit: [`0a313c5b7770d07eec91302d0eff091678b5ac3f`](https://github.com/ROCm/ATOM/commit/0a313c5b7770d07eec91302d0eff091678b5ac3f)
+- Upstream license: [MIT](LICENSE)
+
+See the [HCU setup guide](hcu/README.md) for the Hygon adaptation layer,
+licensed under [Apache-2.0](hcu/LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md)
+for component licenses and local changes.
+
 --------------------------------------------------------------------------------
 
 **ATOM** (AiTer Optimized Model) is a lightweight vLLM-like implementation, focusing on integration and optimization based on [AITER](https://github.com/ROCm/aiter).

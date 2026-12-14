@@ -90,7 +90,7 @@ def test_model_runs_it_only_on_the_measured_deployment(
 @pytest.mark.parametrize(
     "k, need",
     [
-        (None, "a Triton with Gluon's AMD buffer ops"),  # no tp1_triton
+        (None, "a Triton build with the required Gluon buffer ops"),  # no tp1_triton
         (SimpleNamespace(is_supported=lambda: False), "a gfx950 GPU"),
     ],
 )

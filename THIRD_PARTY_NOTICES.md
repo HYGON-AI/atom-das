@@ -4,7 +4,7 @@
 > `hygon-open-source-v1.7` §4 要求）。内部与外部项目的许可证副本见
 > [licenses/](licenses/)。新增移植/借源代码时同步登记本表。
 
-本仓库的整体发布许可为 **Apache-2.0**（见 [LICENSE](LICENSE)）。
+根目录 ATOM 代码采用 [MIT](LICENSE)，[hcu/](hcu/) 适配层采用 [Apache-2.0](hcu/LICENSE)。各子项目的独立许可见下表。
 仓库根目录下的 ATOM 代码树来自上游 MIT 项目，其版权与许可声明按 MIT
 要求逐字保留，见下。
 
@@ -19,9 +19,10 @@
   2026-12-11 导入；见 [UPSTREAM](UPSTREAM)）
 - 引入方式：**整树导入**。仓库根目录下的 `atom/`、`atomrl/`、`docker/`、
   `docs/`、`recipes/`、`scripts/`、`tests/`、`tools/`、`README.md`、
-  `pyproject.toml`、`setup.py` 等均为上游原文，未作修改
+  `pyproject.toml`、`setup.py` 等均来自上游
 - 许可证原文：[licenses/atom.LICENSE](licenses/atom.LICENSE)（MIT，逐字保留）
-- HYGON 修改：**不修改上游文件**。全部适配代码位于 [hcu/](hcu/) 子目录，
+- HYGON 修改：根目录 README 补充来源说明，调整上游诊断、运行日志、异常提示、示例输出及对应测试。
+  HCU 适配层位于 [hcu/](hcu/) 子目录，
   按 Apache-2.0 发布（见 §2）。上游升级方式见
   [hcu/docs/decisions/0001-upstream-pin.md](hcu/docs/decisions/0001-upstream-pin.md)
 
@@ -44,7 +45,7 @@
 Copyright (c) 2026 Hygon Information Technology Co., Ltd.，
 按 Apache-2.0 发布，逐文件带 SPDX 许可头。
 
-该目录实现 ATOM 在 HCU（DTK/HIP）上的适配层，不修改上游任何文件：
+该目录实现 ATOM 在 HCU（DTK/HIP）上的适配层：
 
 - `hcu/compat/` —— 向 `aiter` 命名空间补齐上游 ATOM 期望的符号与签名
 - `hcu/adapter/` —— 上游算子缺失处的 Triton 实现，及 ATOM 侧的运行时钩子

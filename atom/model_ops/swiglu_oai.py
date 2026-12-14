@@ -175,7 +175,7 @@ def swiglu_oai_split(
             f"SwiGLU-OAI expects an even last dimension, got {gate_up.shape[-1]}."
         )
     if not gate_up.is_cuda:
-        raise RuntimeError("SwiGLU-OAI is only supported on AMD GPU tensors.")
+        raise RuntimeError("SwiGLU-OAI is only supported on GPU tensors.")
 
     orig_shape = gate_up.shape
     two_i = orig_shape[-1]

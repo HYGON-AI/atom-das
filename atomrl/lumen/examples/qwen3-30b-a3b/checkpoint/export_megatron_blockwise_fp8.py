@@ -122,7 +122,7 @@ def _production_quantizer(device: torch.device):
     if device.type != "cuda":
         raise ValueError(
             "the production blockwise2d quantizer requires --device cuda; "
-            "run this utility in the Lumen training image on an AMD GPU"
+            "run this utility in the Lumen training image on a compatible GPU"
         )
     from atomrl.lumen.ops.quantize.linear import _quant_blockwise2d_weight
     from atomrl.lumen.quantize.config import _get_float8_e4m3

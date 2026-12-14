@@ -86,7 +86,7 @@ def model_enabled(atom_config, hidden_size: int) -> bool:
     if not _deployment(atom_config):
         return False
     if not kernels_available():
-        need = "a Triton with Gluon's AMD buffer ops" if _K is None else "a gfx950 GPU"
+        need = "a Triton build with the required Gluon buffer ops" if _K is None else "a gfx950 GPU"
         logger.info(f"MiniMax-M3 TP1 prefill path off: it needs {need}")
         return False
     return (

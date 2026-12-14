@@ -9,7 +9,7 @@
 
 ```
 atom-das/
-├── atom/ atomrl/ tests/ tools/ ...   # 上游 ATOM 树（原样）
+├── atom/ atomrl/ tests/ tools/ ...   # 上游 ATOM 树
 └── hcu/                              # 本项目的 HCU 适配层
 ```
 
@@ -32,18 +32,18 @@ pin 的来源随位置而变：**仓库内的树读根目录 `UPSTREAM` 标记**
 1. 分发与开源需要**一个可 clone 的仓库**：克隆下来就是能跑的 ATOM + HCU 适配，不需要
    "再去找一份 ATOM、版本还得对上"。
 2. 但"哪些是我们的、哪些是上游的"必须一眼可辨，所以边界是**目录**而不是补丁：根目录是上游树，
-   `hcu/` 是全部改动，见 ADR 0002。
+   `hcu/` 包含运行时适配层，见 ADR 0002。
 3. 早期曾把上游作为外部 checkout（`ATOM_ROOT` 指向 `../ATOM`），也曾 vendor 到
    `upstream/ATOM`。前者不适合开源分发；后者在同一个仓库里放两份 400 MB 的树，回答不了
    "跑的到底是哪份"。单仓库 + `hcu/` 边界同时解决这两个问题。
 
 ## 约束
 
-- **对上游树零 diff**：根目录下的 ATOM 文件不修改；所有改动只发生在 `hcu/`。
+- 适配逻辑集中在 `hcu/`。升级时保留上游归属说明、输出文案调整和对应测试。
 - 升级上游 = 用新版本替换根目录树（单独一个 commit，不与功能改动混在一起），同步修改
   `hcu/scripts/upstream.py` 的 `PIN`，并重跑 `hcu/scripts/import_probe.py --baseline`，
   差异逐条解释。
-- 本仓库整体按 Apache-2.0 发布（根目录 `LICENSE`）；上游 ATOM 的 MIT 原文逐字保留在 `licenses/atom.LICENSE`，来源与版本记在根目录 `UPSTREAM` 与 `THIRD_PARTY_NOTICES.md`。
+- 根目录 `LICENSE` 保留上游 ATOM 的 MIT 原文，适配层按 Apache-2.0 发布（`hcu/LICENSE`），来源与版本记在根目录 `UPSTREAM` 与 `THIRD_PARTY_NOTICES.md`。
 
 ## 校验
 
@@ -56,8 +56,10 @@ pin 的来源随位置而变：**仓库内的树读根目录 `UPSTREAM` 标记**
 
 ```bash
 cd /path/to/atom-das
-# 用新版本替换根目录的 ATOM 树，保留 hcu/ 与 .git 不动
-rsync -a --delete --exclude 'hcu/' --exclude '.git/' /path/to/new/ATOM/ ./
+# 在独立升级分支同步上游，保留本仓的归属文件和适配层
+rsync -a --delete --exclude '/hcu/' --exclude '/.git/' --exclude '/UPSTREAM' \
+  --exclude '/THIRD_PARTY_NOTICES.md' --exclude '/licenses/atom.LICENSE' /path/to/new/ATOM/ ./
+# 更新 UPSTREAM、许可证副本和来源清单，重新应用 README、输出及测试的本地改动
 sed -i 's/^PIN = .*/PIN = "<new commit>"/' hcu/scripts/upstream.py
 python hcu/scripts/import_probe.py --baseline > /tmp/after.txt
 diff work/logs/import-baseline.txt /tmp/after.txt

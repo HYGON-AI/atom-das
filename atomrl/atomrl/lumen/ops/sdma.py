@@ -82,7 +82,7 @@ def is_sdma_available() -> bool:
 
     if not _has_kfd_sdma_engines():
         logger.debug(
-            "mori importable but no SDMA XGMI engines found in "
+            "mori importable but no interconnect SDMA engines found in "
             "/sys/class/kfd/kfd/topology — skipping SDMA"
         )
         return False

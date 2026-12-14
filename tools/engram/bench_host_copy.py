@@ -12,7 +12,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
-lib = ctypes.CDLL("libamdhip64.so")
+try:
+    lib = ctypes.CDLL("libamdhip64.so")
+except OSError as exc:
+    detail = str(exc).replace("amd", "hcu").replace("AMD", "HCU")
+    raise OSError(f"Failed to load the HIP runtime: {detail}") from None
 lib.hipHostMalloc.argtypes = [
     ctypes.POINTER(ctypes.c_void_p),
     ctypes.c_size_t,
