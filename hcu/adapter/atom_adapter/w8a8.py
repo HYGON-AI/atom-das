@@ -211,6 +211,7 @@ class Experts(_CheckedModule):
         )
         self.experts = nn.Module()
         self.use_aiter = _decode is not None and get_gfx() == "gfx938"
+        self.prefill_experts = None
         self.decode_experts = None
         self.segment_router = None
         if os.getenv("ATOM_HCU_QWEN4_MOE4") == "1":
@@ -242,6 +243,13 @@ class Experts(_CheckedModule):
         e = self.experts
         if self.decode_experts is not None and x.size(0) in (1, 4):
             return self.decode_experts(x, e, weights, ids, quantized).view_as(hidden_states)
+        if self.prefill_experts is not None and 5 <= x.size(0) <= 512:
+            out = self.prefill_experts(
+                x, e.w13_weight, e.w13_weight_scale, e.w2_weight, e.w2_weight_scale,
+                ids, weights,
+            )
+            if out is not None:
+                return out.view_as(hidden_states)
         return fused_moe(
             x, e.w13_weight, e.w2_weight, weights, ids,
             quant_type=aiter.QuantType.per_Token,

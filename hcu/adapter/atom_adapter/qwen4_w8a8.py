@@ -9,6 +9,8 @@ from adapter.atom_adapter import posthoc
 
 
 def _patch(module):
+    import aiter
+    from aiter.jit.utils.chip_info import get_gfx
     from .w8a8 import Experts, Linear, Table, validate
     from atom.model_ops.qwen4_exp import ple_layer
 
@@ -24,6 +26,10 @@ def _patch(module):
         from .qwen4_segments import check_arch, install_layer
 
         check_arch()
+
+    prefill = None
+    if get_gfx() == "gfx938" and os.getenv("ATOM_HCU_QWEN4_AITER_PREFILL", "1") == "1":
+        prefill = vars(aiter).get("qwen4_prefill")
 
     def init(self, atom_config, layer_type, prefix="", **kwargs):
         validate(atom_config)
@@ -61,6 +67,14 @@ def _patch(module):
             if prefix.startswith("mtp."):
                 self.self_attn.o_proj = Linear(4096, 2048)
 
+        if prefill is not None:
+            from .qwen4_prefill import install_gdn, install_qsa
+
+            self.mlp.prefill_experts = prefill.moe_w8a8_prefill
+            if layer_type == "linear_attention":
+                install_gdn(self.linear_attn.attn.impl, prefill)
+            else:
+                install_qsa(self.self_attn, prefill)
         if segments:
             install_layer(self, prefix.startswith("mtp."))
 
@@ -84,10 +98,12 @@ def _patch(module):
     features = ["TP1 INT8 projections", "PLE", "stacked experts"]
     if segments:
         features.append("gfx938 FlyDSL segments")
+    if prefill is not None:
+        features.append("AITER prefill for FP8 QSA, GDN and W8A8 MoE")
     if hc4:
         features.append("HC4")
     if os.getenv("ATOM_HCU_QWEN4_MOE4") == "1":
-        from .w8a8 import _decode, get_gfx
+        from .w8a8 import _decode
 
         if _decode is not None and get_gfx() == "gfx938":
             features.append("AITER shared routing and W8A8 decode")
