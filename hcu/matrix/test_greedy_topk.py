@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Batched greedy sampling must return one ID per row, including ties."""
-import torch
 
+import torch
 from compat.aiter.atom_compat.topk import topk_select
 
 

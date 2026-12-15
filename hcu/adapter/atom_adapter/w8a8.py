@@ -2,17 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """TP1 Qwen4 INT8 layers. The checkpoint is channel-scaled and unshuffled."""
+
 import logging
 import os
 
+import aiter
 import torch
 import triton
 import triton.language as tl
-from torch import nn
-import aiter
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.quant import per_token_quant_hip
+from torch import nn
+
 from atom.model_ops.linear import MergedReplicatedLinear
 from atom.model_ops.triton_topk_softmax import triton_topk_softmax
 
@@ -27,7 +29,9 @@ def validate(config):
         or config.online_quant_config
         or config.quant_config.quant_method
     ):
-        raise ValueError("Qwen4 W8A8 requires gfx936 or gfx938, BF16, TP1, no EP or online quantization")
+        raise ValueError(
+            "Qwen4 W8A8 requires gfx936 or gfx938, BF16, TP1, no EP or online quantization"
+        )
     scheme = getattr(hf, "compression_config", {}) or {}
     groups = list(scheme.get("config_groups", {}).values())
     if (
@@ -87,7 +91,9 @@ def _param(shape, dtype, loader, parts, **options):
 
 def _copy(dst, src):
     if dst.shape != src.shape or dst.dtype != src.dtype:
-        raise ValueError(f"Expected {dst.shape} {dst.dtype}, got {src.shape} {src.dtype}")
+        raise ValueError(
+            f"Expected {dst.shape} {dst.dtype}, got {src.shape} {src.dtype}"
+        )
     dst.data.copy_(src)
 
 
@@ -118,7 +124,9 @@ class Linear(_CheckedModule):
         return self.from_quantized(xq, scale, otype)
 
     def from_quantized(self, xq, scale, otype=torch.bfloat16):
-        return aiter.gemm_a8w8_CK(xq, self.weight, scale, self.weight_scale, dtype=otype)
+        return aiter.gemm_a8w8_CK(
+            xq, self.weight, scale, self.weight_scale, dtype=otype
+        )
 
 
 @triton.jit
@@ -144,8 +152,12 @@ class Table(_CheckedModule):
         self.weight = _param(
             (rows, dim), torch.int8, None, range(128), device="cpu", pin_memory=True
         )
-        self.register_buffer("address", torch.zeros(1, dtype=torch.int64), persistent=False)
-        self.weight_scale = _param((rows, 1), torch.float32, self.load_scale, range(128))
+        self.register_buffer(
+            "address", torch.zeros(1, dtype=torch.int64), persistent=False
+        )
+        self.weight_scale = _param(
+            (rows, 1), torch.float32, self.load_scale, range(128)
+        )
 
     def load_shard(self, shard, start, src):
         _copy(self.weight.narrow(0, start, src.size(0)), src)
@@ -167,11 +179,18 @@ class Table(_CheckedModule):
         )
 
     def forward(self, ids):
-        out = torch.empty((ids.numel(), self.weight.size(1)), device=ids.device, dtype=torch.bfloat16)
+        out = torch.empty(
+            (ids.numel(), self.weight.size(1)), device=ids.device, dtype=torch.bfloat16
+        )
         if ids.numel():
             _lookup[(ids.numel(),)](
-                ids.contiguous(), self.address, self.weight_scale, out,
-                self.vocab_end_idx, self.weight.size(1), num_warps=1,
+                ids.contiguous(),
+                self.address,
+                self.weight_scale,
+                out,
+                self.vocab_end_idx,
+                self.weight.size(1),
+                num_warps=1,
             )
         return out
 
@@ -224,9 +243,16 @@ class Experts(_CheckedModule):
             triton_topk_softmax(weights, ids[:, :8], logits, 1, renormalize=True)
         e = self.experts
         if self.decode_experts is not None and x.size(0) in (1, 4):
-            return self.decode_experts(x, e, weights, ids, quantized).view_as(hidden_states)
+            return self.decode_experts(x, e, weights, ids, quantized).view_as(
+                hidden_states
+            )
         return fused_moe(
-            x, e.w13_weight, e.w2_weight, weights, ids,
+            x,
+            e.w13_weight,
+            e.w2_weight,
+            weights,
+            ids,
             quant_type=aiter.QuantType.per_Token,
-            w1_scale=e.w13_weight_scale, w2_scale=e.w2_weight_scale,
+            w1_scale=e.w13_weight_scale,
+            w2_scale=e.w2_weight_scale,
         ).view_as(hidden_states)

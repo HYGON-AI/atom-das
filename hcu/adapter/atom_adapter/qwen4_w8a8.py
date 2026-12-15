@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Opt-in Qwen4-35B compressed-tensors INT8 target and draft on gfx936 and gfx938."""
+
 import copy
 import os
 
@@ -9,8 +10,9 @@ from adapter.atom_adapter import posthoc
 
 
 def _patch(module):
-    from .w8a8 import Experts, Linear, Table, validate
     from atom.model_ops.qwen4_exp import ple_layer
+
+    from .w8a8 import Experts, Linear, Table, validate
 
     # Keep the upstream hash and shard checks. The standard embedding factory
     # now creates the pinned INT8 table, so bypass its BF16/FP8 UVA selector.
@@ -43,9 +45,14 @@ def _patch(module):
             gdn = self.linear_attn
             del gdn.in_proj_qkvzba
             gdn.quantized_inputs = True
-            gdn.in_proj_qkvz = Linear(2048, 12288, {"qkv": (0, 8192), "z": (8192, 4096)})
+            gdn.in_proj_qkvz = Linear(
+                2048, 12288, {"qkv": (0, 8192), "z": (8192, 4096)}
+            )
             gdn.in_proj_ba = module.MergedColumnParallelLinear(
-                2048, [32, 32], bias=False, quant_config=None,
+                2048,
+                [32, 32],
+                bias=False,
+                quant_config=None,
                 prefix=f"{prefix}.linear_attn.in_proj_ba",
             )
             gdn.packed_modules_mapping = {
@@ -98,6 +105,7 @@ def _patch_mtp(module):
         install_head(module.Qwen4ExpMTP)
 
     from .w8a8 import Linear
+
     original = module.Qwen4ExpMultiTokenPredictor.__init__
 
     def init(self, atom_config):

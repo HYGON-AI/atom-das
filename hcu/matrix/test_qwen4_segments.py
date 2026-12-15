@@ -25,7 +25,7 @@ def test_router(m):
     from adapter.atom_adapter.qwen4_flydsl import project
     from adapter.atom_adapter.qwen4_router import route
 
-    w = torch.randn(257, 2048, device="cuda", dtype=torch.bfloat16) * .01
+    w = torch.randn(257, 2048, device="cuda", dtype=torch.bfloat16) * 0.01
     for zero in (False, True):
         x = torch.randn(m, 2048, device="cuda", dtype=torch.bfloat16)
         if zero:
@@ -35,7 +35,7 @@ def test_router(m):
         logits, xq, scale = project(x, w, quant=True, ids=ids)
         assert (ids[:, 8] == 256).all()
         expected = x.float() @ w.float().T
-        torch.testing.assert_close(logits.float(), expected, rtol=.0041, atol=.0001)
+        torch.testing.assert_close(logits.float(), expected, rtol=0.0041, atol=0.0001)
         q, s = per_token_quant_hip(x, quant_dtype=torch.int8)
         torch.testing.assert_close(xq, q, rtol=0, atol=1)
         torch.testing.assert_close(scale, s)
@@ -70,7 +70,7 @@ def test_selector_replay_ties_padding_and_tail():
             expected = out.new_full((2051,), -1)
             end = min(512, groups) * 4
             expected[:end] = torch.arange(end, device="cuda")
-            expected[end:end + tail] = 4 * groups + torch.arange(tail, device="cuda")
+            expected[end : end + tail] = 4 * groups + torch.arange(tail, device="cuda")
             torch.testing.assert_close(out[row], expected)
     scores[:, 600] = 1
     req[:2] = -1
@@ -99,8 +99,8 @@ def test_paged_index_update():
 
     def reference(src, pos):
         x = src.float()
-        norm = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1.e-6)
-        x = (x * norm * (1. + w.float())).bfloat16()
+        norm = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1.0e-6)
+        x = (x * norm * (1.0 + w.float())).bfloat16()
         f = torch.arange(32, device="cuda")
         c = rope.cos_cache[pos[f % 3].T, f][:, None, :].bfloat16()
         s = rope.sin_cache[pos[f % 3].T, f][:, None, :].bfloat16()
@@ -116,4 +116,6 @@ def test_paged_index_update():
         (queries, reference(packed[:, :512].reshape(4, 4, 128), positions)),
         (compressed[1, :1], reference(pooled, axes[1, 0].T)),
     ):
-        torch.testing.assert_close(result.float(), expected.float(), rtol=.01, atol=.001)
+        torch.testing.assert_close(
+            result.float(), expected.float(), rtol=0.01, atol=0.001
+        )

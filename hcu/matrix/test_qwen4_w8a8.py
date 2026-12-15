@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Regression tests for the TP1 compressed Qwen4 checkpoint."""
-import torch
 
+import torch
 from adapter.atom_adapter.w8a8 import Linear, Table, _expert_load
 
 
@@ -114,8 +114,8 @@ def test_qsa_merge_replay_with_new_widths():
 def test_decode_experts_with_permuted_routes():
     from types import SimpleNamespace
 
-    from aiter.ops.quant import per_token_quant_hip
     from adapter.atom_adapter.qwen4_moe import decode_experts
+    from aiter.ops.quant import per_token_quant_hip
 
     def dequantize(x):
         quant, scale = per_token_quant_hip(x.contiguous(), quant_dtype=torch.int8)
