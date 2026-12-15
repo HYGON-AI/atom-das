@@ -115,6 +115,9 @@ class Linear(_CheckedModule):
 
     def forward(self, x, otype=torch.bfloat16):
         xq, scale = per_token_quant_hip(x.contiguous(), quant_dtype=torch.int8)
+        return self.from_quantized(xq, scale, otype)
+
+    def from_quantized(self, xq, scale, otype=torch.bfloat16):
         return aiter.gemm_a8w8_CK(xq, self.weight, scale, self.weight_scale, dtype=otype)
 
 
@@ -195,6 +198,7 @@ class Experts(_CheckedModule):
         )
         self.experts = nn.Module()
         self.decode_experts = None
+        self.segment_router = None
         if os.getenv("ATOM_HCU_QWEN4_MOE4") == "1":
             from .qwen4_moe import decode_experts
 
@@ -208,14 +212,19 @@ class Experts(_CheckedModule):
 
     def forward(self, hidden_states, reduce_results=True):
         x = hidden_states.reshape(-1, 2048)
-        logits = self.gate(x)
         weights = torch.empty((x.size(0), 9), device=x.device, dtype=torch.float32)
         ids = torch.empty_like(weights, dtype=torch.int32)
-        ids[:, 8].fill_(256)
-        triton_topk_softmax(weights, ids[:, :8], logits, 1, renormalize=True)
+        quantized = None
+        if self.segment_router is not None and x.size(0) in (1, 4):
+            logits, quantized = self.segment_router(x, self.gate, ids, weights)
+        else:
+            logits = self.gate(x)
+            ids[:, 8].fill_(256)
+        if logits is not None:
+            triton_topk_softmax(weights, ids[:, :8], logits, 1, renormalize=True)
         e = self.experts
         if self.decode_experts is not None and x.size(0) in (1, 4):
-            return self.decode_experts(x, e, weights, ids).view_as(hidden_states)
+            return self.decode_experts(x, e, weights, ids, quantized).view_as(hidden_states)
         return fused_moe(
             x, e.w13_weight, e.w2_weight, weights, ids,
             quant_type=aiter.QuantType.per_Token,

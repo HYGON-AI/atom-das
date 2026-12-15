@@ -4,6 +4,7 @@
 """FlyDSL reduction for ATOM's per-token sparse paged GQA partials."""
 import functools
 import logging
+import os
 
 import flydsl.compiler as fc
 import flydsl.expr as fx
@@ -59,6 +60,12 @@ def reduce_split_k(out, target, partial_max, partial_sum, widths, kv_splits, til
     if out.shape[2] != 256 or out.dtype != torch.bfloat16 or not out.is_contiguous():
         raise ValueError("FlyDSL QSA reduce expects contiguous BF16 D=256")
     _log_shape(out.size(0), out.size(1), kv_splits, tile_size)
+    if os.getenv("ATOM_HCU_QWEN4_SEGMENTS") == "1":
+        from .qwen4_flydsl import launch
+
+        launch(_launch, (out, target, partial_max, partial_sum, widths),
+               (out.size(0) * out.size(1), out.size(1), kv_splits, tile_size))
+        return
     ptrs = [fc.from_c_void_p(dtype, tensor.data_ptr()) for tensor, dtype in zip(
         (out, target, partial_max, partial_sum, widths),
         (fx.BFloat16, fx.Float32, fx.Float32, fx.Float32, fx.Int32),

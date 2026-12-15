@@ -47,10 +47,12 @@ def _down_sum(x, xs, w, scales, ids, probs, out, BLOCK: tl.constexpr):
     tl.store(out + token * 2048 + n, total)
 
 
-def decode_experts(x, experts, weights, ids):
+def decode_experts(x, experts, weights, ids, quantized=None):
     """Inputs are the TP1 router's dense [M,9] probabilities and slot indices."""
     tokens = x.shape[0]
-    xq, xs = per_token_quant_hip(x.contiguous(), quant_dtype=torch.int8)
+    if quantized is None:
+        quantized = per_token_quant_hip(x.contiguous(), quant_dtype=torch.int8)
+    xq, xs = quantized
     mid = x.new_empty((tokens * 9, 512))
     _gate_up[(512 // 4, tokens * 9)](
         xq, xs, experts.w13_weight, experts.w13_weight_scale, ids, mid, 4, num_warps=4

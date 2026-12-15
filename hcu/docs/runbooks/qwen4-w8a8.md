@@ -28,17 +28,20 @@ mkdir "${VIEW:?}"
 ln -s "${MODEL:?}"/{config.json,generation_config.json,model*.safetensors*,tokenizer-compat/*} "$VIEW/"
 export HIP_VISIBLE_DEVICES="${CARD:?}"
 export ATOM_HCU_QWEN4_W8A8=1 ATOM_LOADER_NUM_THREADS=4
+export ATOM_QSA_DRAFT_KV_BF16=1
 export HIP_GRAPH_ACCUMULATE_DISPATCH=1 ACCUMULATE_DISPATCH_PROFILE_LEVEL=FULL_PROFILE
 bash hcu/scripts/serve.sh --model "$VIEW" --served-model-name qwen4-35b-a3b \
+  --kv_cache_dtype fp8 --index_cache_dtype bf16 \
   --tensor-parallel-size 1 --level 0 --cudagraph-mode FULL \
   --cudagraph-capture-sizes '[1]' --method mtp --num-speculative-tokens 3 \
   --max-model-len 8192 --max-num-batched-tokens 512 --max-num-seqs 1 \
-  --gpu-memory-utilization 0.82 --host 127.0.0.1 --port 19346 --server-port 19346
+  --gpu-memory-utilization 0.39 --host 127.0.0.1 --port 19346 --server-port 19346
 ```
 
-The command budgets 82% of a 64 GiB gfx936 card. On a 144 GiB gfx938
-card, use `--gpu-memory-utilization 0.39` for a similar absolute budget
-(about 56 GiB) with this single-request configuration.
+This gfx938 command uses 39% of a 144 GiB card (about 56 GiB). The main
+QSA K/V cache uses FP8. The index and draft caches stay BF16. On a 64 GiB
+gfx936, a fraction of 0.82 gives a similar absolute budget. The gfx938
+segments below have only been tested on gfx938.
 
 Only enable the adapter for this export. The generic ATOM quantization
 parser reads `quantization_config`, while this checkpoint supplies
@@ -69,10 +72,45 @@ apply. Check `Qwen4 INT8 PLE`, `Qwen4 W8A8` and (when enabled)
 `FlyDSL QSA reduce` in the server log. The MTP model shares the target
 embedding and LM head. Missing packed projection or PLE slices are errors.
 
+## gfx938 single-request segments
+
+Keep the three decode options above enabled for the FP8 KV baseline.
+Enable these switches before launching the server to try the segments.
+
+```bash
+export ATOM_HCU_QWEN4_HC4=1 ATOM_HCU_QWEN4_FLYDSL_QSA=1 ATOM_HCU_QWEN4_MOE4=1
+export ATOM_HCU_QWEN4_SEGMENTS=1
+# Optional vocabulary projection outside the decoder layers
+export ATOM_HCU_QWEN4_FLYDSL_HEAD=1
+```
+
+The segment switch enables FlyDSL for one or four contiguous BF16 rows.
+A wave shares one weight row across the input rows. Additional waves in
+the same launch quantize the input to the GDN QKVZ or the experts.
+The standard router still uses a separate top-k kernel. To minimize
+launches, add `ATOM_HCU_QWEN4_FLYDSL_ROUTER=1` with segments and MOE4.
+One workgroup then handles all 257 finite logits, routing and quantization
+for a token. This reduces parallelism and can increase latency.
+
+The QSA index path specializes the 8192-token decode graph with 2048
+group scores, a 512-group budget and a tail of up to three tokens. The
+first kernel normalizes and rotates index queries and stores raw keys
+and positions. The second pools completed groups, normalizes and rotates
+their keys and writes the BF16 index cache. Their launch boundary makes
+all raw rows visible. A separate kernel orders nonnegative group scores,
+breaks ties by smaller column id and expands the winners and tail.
+Other widths and index formats keep the native selector.
+
+The head switch independently accelerates local BF16 logits with 248320
+vocabulary rows. Row sampling, output buffers and argmax keep their ATOM
+contracts. The first draft step runs eagerly. Cache compiled functions by
+device, pointer types and shape, and pass current pointers and stream on
+each call. Check both graph and eager intervals when profiling.
+
 ## Check the kernels
 
 On an idle card, with the adapter startup hook and the repository on the
-Python path, run `python -m pytest -q hcu/matrix/test_qwen4_w8a8.py`.
+Python path, run `python -m pytest -q hcu/matrix/test_qwen4_w8a8.py hcu/matrix/test_qwen4_segments.py`.
 The FlyDSL check skips when the package is absent. Use the same greedy
 requests before and after enabling the options. Include arithmetic, record
 retrieval across prefill chunks and a prompt longer than the 2048-token

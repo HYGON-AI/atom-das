@@ -19,6 +19,12 @@ def _patch(module):
     original = module.Qwen4ExpDecoderLayer.__init__
     hc4 = os.getenv("ATOM_HCU_QWEN4_HC4") == "1"
 
+    segments = os.getenv("ATOM_HCU_QWEN4_SEGMENTS") == "1"
+    if segments:
+        from .qwen4_segments import check_arch, install_layer
+
+        check_arch()
+
     def init(self, atom_config, layer_type, prefix="", **kwargs):
         validate(atom_config)
         cfg = copy.copy(atom_config)
@@ -55,9 +61,16 @@ def _patch(module):
             if prefix.startswith("mtp."):
                 self.self_attn.o_proj = Linear(4096, 2048)
 
+        if segments:
+            install_layer(self, prefix.startswith("mtp."))
+
     module.Qwen4ExpDecoderLayer.__init__ = init
     module.Qwen4ExpSparseMoeBlock = Experts
     cls = module.Qwen4ExpForConditionalGeneration
+    if os.getenv("ATOM_HCU_QWEN4_FLYDSL_HEAD") == "1":
+        from .qwen4_segments import install_head
+
+        install_head(cls)
     # Stacked expert weights have no .weight suffix. Scales do carry a dot.
     cls.weights_mapping = {
         ".mlp.experts.gate_up_proj.weight_scale": ".mlp.experts.w13_weight_scale",
@@ -69,6 +82,8 @@ def _patch(module):
         for part, dest in (("gate", "w13"), ("up", "w13"), ("down", "w2"))
     } | cls.packed_modules_mapping
     features = ["TP1 INT8 projections", "PLE", "stacked experts"]
+    if segments:
+        features.append("gfx938 FlyDSL segments")
     if hc4:
         features.append("HC4")
     if os.getenv("ATOM_HCU_QWEN4_MOE4") == "1":
@@ -77,6 +92,11 @@ def _patch(module):
 
 
 def _patch_mtp(module):
+    if os.getenv("ATOM_HCU_QWEN4_FLYDSL_HEAD") == "1":
+        from .qwen4_segments import install_head
+
+        install_head(module.Qwen4ExpMTP)
+
     from .w8a8 import Linear
     original = module.Qwen4ExpMultiTokenPredictor.__init__
 
