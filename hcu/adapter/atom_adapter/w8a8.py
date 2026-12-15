@@ -243,7 +243,7 @@ class Experts(_CheckedModule):
         e = self.experts
         if self.decode_experts is not None and x.size(0) in (1, 4):
             return self.decode_experts(x, e, weights, ids, quantized).view_as(hidden_states)
-        if self.prefill_experts is not None and 5 <= x.size(0) <= 512:
+        if self.prefill_experts is not None and (x.size(0) == 3 or 5 <= x.size(0) <= 512):
             out = self.prefill_experts(
                 x, e.w13_weight, e.w13_weight_scale, e.w2_weight, e.w2_weight_scale,
                 ids, weights,
