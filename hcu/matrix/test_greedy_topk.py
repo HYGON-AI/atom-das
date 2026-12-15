@@ -17,6 +17,32 @@ def test_low_ties():
     assert torch.equal(values, scores.gather(-1, ids))
 
 
+def test_mtp_anchor_ids():
+    scores = torch.tensor([[3, 3, 1], [1, 2, 4]], dtype=torch.bfloat16, device="cuda")
+    _, ids = topk_select(scores, 1, tie="low")
+    tokens = torch.full((5,), -1, dtype=torch.int32, device=scores.device)
+    anchors = torch.tensor([1, 4], device=scores.device)
+    tokens.scatter_(0, anchors, ids.view(-1))
+    assert tokens.tolist() == [-1, 0, -1, -1, 2]
+
+
+def test_mtp_graph_output():
+    scores = torch.tensor([[3, 3, 1], [1, 2, 4]], dtype=torch.bfloat16, device="cuda")
+    out = torch.empty((2, 1), dtype=torch.int32, device=scores.device)
+    _, ids = topk_select(scores, 1, tie="low", output_idx=out)
+    assert ids is out
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        topk_select(scores, 1, tie="low", output_idx=out)
+    graph.replay()
+    assert out.tolist() == [[0], [2]]
+    scores.copy_(scores.flip(0))
+    graph.replay()
+    assert out.tolist() == [[2], [0]]
+
+
 if __name__ == "__main__":
     test_low_ties()
+    test_mtp_anchor_ids()
+    test_mtp_graph_output()
     print("batched low-tie sampling passed")

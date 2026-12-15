@@ -12,10 +12,9 @@ the kernel name each index resolved to on the machine that produced the table.
 That is a correct check -- a solution index means nothing if the library
 renumbers its kernels -- but it aborts the whole model over a *performance*
 table. Here we demote it: keep the mismatch visible in the log and fall back to
-the untuned path (``apply_torch_mm``), which is slower and correct.
-
-This is a performance regression by construction, not a numerics change: no
-solution from a mismatched table is used.
+the untuned path (``apply_torch_mm``). The underlying BLAS can change BF16
+accumulation order with the GEMM row count on gfx938. See the Qwen4
+per-request prefill option in the HCU README.
 """
 
 from __future__ import annotations

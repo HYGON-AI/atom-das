@@ -13,6 +13,8 @@ def topk_select(
     k: int,
     dim: int = -1,
     tie: str = "high",
+    *,
+    output_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``torch.topk`` with ATOM's tie-break contract.
 
@@ -22,19 +24,29 @@ def topk_select(
     observed to hand back the larger index first, so ties are resolved
     explicitly here rather than trusted to the backend.
 
-    Returns ``(values, indices)`` like ``torch.topk``.
+    Greedy token IDs must match the int32 MTP input buffer. A captured
+    draft head can supply its own output storage via ``output_idx``.
     """
     if tie not in ("high", "low"):
         raise ValueError(f"tie must be 'high' or 'low', got {tie!r}")
 
-    if tie == "low":
-        if k == 1:
-            return logits.max(dim=dim, keepdim=True)
+    if tie == "low" and k == 1:
+        values, indices = logits.max(dim=dim, keepdim=True)
+        if output_idx is None:
+            return values, indices.to(torch.int32)
+    elif tie == "low":
         # Stable order across the entire axis also resolves ties at the cutoff.
         order = torch.argsort(logits, dim=dim, descending=True, stable=True)
         indices = order.narrow(dim, 0, k)
-        return logits.gather(dim, indices), indices
-    return torch.topk(logits, k, dim=dim, largest=True, sorted=True)
+        values = logits.gather(dim, indices)
+    else:
+        values, indices = torch.topk(logits, k, dim=dim, largest=True, sorted=True)
+
+    if output_idx is not None:
+        if output_idx.shape != indices.shape:
+            raise ValueError("output_idx must match the top-k index shape")
+        indices = output_idx.copy_(indices)
+    return values, indices
 
 
 def topk_gating(
