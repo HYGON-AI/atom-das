@@ -20,14 +20,14 @@ from atom.model_ops.triton_topk_softmax import triton_topk_softmax
 def validate(config):
     hf = config.hf_config
     if (
-        get_gfx() != "gfx936"
+        get_gfx() not in ("gfx936", "gfx938")
         or config.torch_dtype != torch.bfloat16
         or config.tensor_parallel_size != 1
         or config.enable_expert_parallel
         or config.online_quant_config
         or config.quant_config.quant_method
     ):
-        raise ValueError("Qwen4 W8A8 requires gfx936, BF16, TP1, no EP or online quantization")
+        raise ValueError("Qwen4 W8A8 requires gfx936 or gfx938, BF16, TP1, no EP or online quantization")
     scheme = getattr(hf, "compression_config", {}) or {}
     groups = list(scheme.get("config_groups", {}).values())
     if (

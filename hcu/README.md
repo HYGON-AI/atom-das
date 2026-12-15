@@ -38,7 +38,7 @@ a `.pth` hook is the only place that covers every interpreter in the container.
    injected, per category.
 
 See the [Qwen4-35B W8A8 runbook](docs/runbooks/qwen4-w8a8.md) for the
-opt-in INT8 PLE and MTP deployment on a single gfx936 card.
+opt-in INT8 PLE and MTP deployment on a single gfx936 or gfx938 card.
 
 ## Quick start
 

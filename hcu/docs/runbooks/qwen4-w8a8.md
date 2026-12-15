@@ -1,6 +1,6 @@
-# Qwen4-35B-A3B W8A8 on gfx936
+# Qwen4-35B-A3B W8A8 on gfx936 and gfx938
 
-Use one 64 GiB gfx936 card, BF16 activations, TP1 and no EP. This path
+Use one gfx936 or gfx938 card, BF16 activations, TP1 and no EP. This path
 targets the compressed-tensors export with INT8 PLE and MTP. It expects
 symmetric per-channel INT8 weights with FP32 scales, dynamic per-token
 INT8 activations and stacked routed experts. The target output projections,
@@ -36,6 +36,10 @@ bash hcu/scripts/serve.sh --model "$VIEW" --served-model-name qwen4-35b-a3b \
   --gpu-memory-utilization 0.82 --host 127.0.0.1 --port 19346 --server-port 19346
 ```
 
+The command budgets 82% of a 64 GiB gfx936 card. On a 144 GiB gfx938
+card, use `--gpu-memory-utilization 0.39` for a similar absolute budget
+(about 56 GiB) with this single-request configuration.
+
 Only enable the adapter for this export. The generic ATOM quantization
 parser reads `quantization_config`, while this checkpoint supplies
 `compression_config`. Other deployments should leave the switch unset.
@@ -47,7 +51,7 @@ Choose these options independently before starting the server. All default to of
 - `ATOM_HCU_QWEN4_HC4=1` extends the target's two-kernel HC implementation
   through four rows, including the MTP3 verification step. The draft uses
   its regular HC path.
-- `ATOM_HCU_QWEN4_FLYDSL_QSA=1` needs the gfx936 FlyDSL package (tested
+- `ATOM_HCU_QWEN4_FLYDSL_QSA=1` needs an HCU FlyDSL package (tested
   with `0.5.4+hcu.53a25b68`). For the portable paged GQA kernel, two KV
   heads and selection widths of at least 512, use 64 splits at one row
   and 16 splits at four rows. A FlyDSL kernel merges unnormalized FP32

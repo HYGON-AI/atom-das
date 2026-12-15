@@ -53,7 +53,7 @@ def _patch(module) -> str | None:
         splits.__atom_compat__ = True
         module.reduce_split_k = reduce_split_k
         module._kv_splits_heuristic = splits
-        return "Qwen4 W8A8: FlyDSL sparse GQA reduce for 1/4 rows on gfx936"
+        return "Qwen4 W8A8: FlyDSL sparse GQA reduce for 1/4 rows"
     if os.environ.get(_ENV):
         return None  # the caller asked for the heuristic; leave it alone
 
