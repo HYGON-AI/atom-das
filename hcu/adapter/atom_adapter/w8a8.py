@@ -17,6 +17,19 @@ from atom.model_ops.linear import MergedReplicatedLinear
 from atom.model_ops.triton_topk_softmax import triton_topk_softmax
 
 
+# Older wheels lack the dense decode op and route through ATOM's kernels.
+_decode = vars(aiter).get("moe_w8a8_decode")
+
+
+def _decode_aiter(x, experts, weights, ids, quantized=None):
+    if quantized is None:
+        quantized = per_token_quant_hip(x.contiguous(), quant_dtype=torch.int8)
+    return _decode(
+        *quantized, experts.w13_weight, experts.w13_weight_scale,
+        experts.w2_weight, experts.w2_weight_scale, ids, weights,
+    )
+
+
 def validate(config):
     hf = config.hf_config
     if (
@@ -197,12 +210,13 @@ class Experts(_CheckedModule):
             2048, [256, 1], bias=False, quant_config=None, prefix=f"{prefix}.gate"
         )
         self.experts = nn.Module()
+        self.use_aiter = _decode is not None and get_gfx() == "gfx938"
         self.decode_experts = None
         self.segment_router = None
         if os.getenv("ATOM_HCU_QWEN4_MOE4") == "1":
             from .qwen4_moe import decode_experts
 
-            self.decode_experts = decode_experts
+            self.decode_experts = _decode_aiter if self.use_aiter else decode_experts
         for name, n, k in (("w13", 1024, 2048), ("w2", 2048, 512)):
             parts = (None, "gate", "up") if name == "w13" else (None, "down")
             w = _param((257, n, k), torch.int8, _expert_load, parts)
@@ -221,7 +235,10 @@ class Experts(_CheckedModule):
             logits = self.gate(x)
             ids[:, 8].fill_(256)
         if logits is not None:
-            triton_topk_softmax(weights, ids[:, :8], logits, 1, renormalize=True)
+            if self.use_aiter:
+                aiter.topk_softmax(weights, ids[:, :8], None, logits, True, 1, "sigmoid")
+            else:
+                triton_topk_softmax(weights, ids[:, :8], logits, 1, renormalize=True)
         e = self.experts
         if self.decode_experts is not None and x.size(0) in (1, 4):
             return self.decode_experts(x, e, weights, ids, quantized).view_as(hidden_states)

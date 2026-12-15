@@ -87,7 +87,12 @@ def _patch(module):
     if hc4:
         features.append("HC4")
     if os.getenv("ATOM_HCU_QWEN4_MOE4") == "1":
-        features.append("four-kernel MoE")
+        from .w8a8 import _decode, get_gfx
+
+        if _decode is not None and get_gfx() == "gfx938":
+            features.append("AITER shared routing and W8A8 decode")
+        else:
+            features.append("ATOM W8A8 decode")
     return "Qwen4 W8A8: " + ", ".join(features)
 
 
