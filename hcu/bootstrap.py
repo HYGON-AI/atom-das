@@ -19,6 +19,7 @@ Design rules:
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import sys
 
 _INJECTED_ATTRS: list[str] = []
@@ -47,6 +48,11 @@ def _install_submodules() -> None:
     for short, target in SUBMODULES.items():
         full = f"aiter.{short}"
         if full in sys.modules or hasattr(aiter, short):
+            continue
+        if (
+            short == "ops.fused_qk_rmsnorm_group_quant"
+            and importlib.util.find_spec(full) is not None
+        ):
             continue
         mod = importlib.import_module(target)
         sys.modules[full] = mod

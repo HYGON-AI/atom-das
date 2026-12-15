@@ -68,6 +68,10 @@ def install() -> list[str]:
     except ImportError as exc:  # pragma: no cover
         return [f"skipped (aiter.tuned_gemm unavailable: {exc})"]
 
+    if getattr(TunedGemm, "handles_kernel_mismatch", False):
+        _installed = True
+        return _add_out_keyword()
+
     original = TunedGemm.load_best_sols
 
     def load_best_sols(self):
