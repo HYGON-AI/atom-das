@@ -30,6 +30,11 @@ def _patch(module):
     prefill = None
     if get_gfx() == "gfx938" and os.getenv("ATOM_HCU_QWEN4_AITER_PREFILL", "1") == "1":
         prefill = vars(aiter).get("qwen4_prefill")
+        if prefill is not None:
+            from atom.model_ops.qwen4_exp.ops import qsa
+            from .qwen4_prefill import install_mqa
+
+            install_mqa(qsa, prefill)
 
     def init(self, atom_config, layer_type, prefix="", **kwargs):
         validate(atom_config)

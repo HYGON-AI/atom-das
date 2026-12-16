@@ -8,6 +8,69 @@ from functools import wraps
 import torch
 
 
+def install_mqa(module, ops):
+    original = module.qsa_paged_mqa_logits
+    scorer = vars(ops).get("mqa_logits")
+    if scorer is None or getattr(original, "_hcu_mqa", False):
+        return
+
+    @wraps(original)
+    def logits(
+        q,
+        compressed_k_cache,
+        page_table,
+        token_to_request,
+        query_positions,
+        context_lens,
+        compress_ratio=4,
+        score_divisor=None,
+        max_columns=None,
+        row_starts=None,
+        allow_flydsl=False,
+        compressed_k_scale=None,
+    ):
+        if (
+            compressed_k_scale is None
+            and q.size(0) >= 64
+            and (q.size(0) > 256 or module.envs.ATOM_QSA_STACKED_DECODE_SCORER)
+            and not (
+                allow_flydsl
+                and compressed_k_cache.size(1) == module.qsa_flydsl_layout.PAGE_SIZE
+            )
+        ):
+            result = scorer(
+                q,
+                compressed_k_cache,
+                page_table,
+                token_to_request,
+                query_positions,
+                context_lens,
+                compress_ratio,
+                score_divisor,
+                max_columns,
+                row_starts,
+            )
+            if result is not None:
+                return result
+        return original(
+            q,
+            compressed_k_cache,
+            page_table,
+            token_to_request,
+            query_positions,
+            context_lens,
+            compress_ratio,
+            score_divisor,
+            max_columns,
+            row_starts,
+            allow_flydsl,
+            compressed_k_scale,
+        )
+
+    logits._hcu_mqa = True
+    module.qsa_paged_mqa_logits = logits
+
+
 def install_qsa(attention, ops):
     original = attention._attend
 
@@ -32,14 +95,17 @@ def install_qsa(attention, ops):
     attention._attend = attend
 
 
-def _chunk(ops, q, k, v, g, beta, state, src, dst, reset, out):
-    """Keep ATOM's WY preparation and output projection, use paged state for H."""
+def _chunk(ops, q, k, v, g, beta, state, src, dst, reset, out, *, prepared=None):
+    """Use ATOM's triangular solve, WY merge and output projection."""
     from atom.model_ops.fla_ops import chunk
 
     t = q.shape[1]
-    q = chunk.l2norm_fwd(q.contiguous())
-    k = chunk.l2norm_fwd(k.contiguous())
-    g, A = chunk.fused_cumsum_kkt(g, k, beta, chunk_size=64)
+    if prepared is None:
+        q = chunk.l2norm_fwd(q.contiguous())
+        k = chunk.l2norm_fwd(k.contiguous())
+        g, A = chunk.fused_cumsum_kkt(g, k, beta, chunk_size=64)
+    else:
+        q, k, g, beta, A = prepared
     inverse = torch.empty((1, t, 32, 16), device=k.device, dtype=torch.float32)
     chunk.solve_tril_16x16_kernel[((t + 15) // 16, 32)](
         A=A,
@@ -65,6 +131,7 @@ def install_gdn(impl, ops):
     if type(impl) is not gdn.GatedDeltaNet:
         return
     original = impl.forward
+    prepare = vars(ops).get("gdn_prepare") if ops is not None else None
 
     @wraps(original)
     def forward(mixed_qkv, b, a, core_attn_out, layer_name):
@@ -118,11 +185,16 @@ def install_gdn(impl, ops):
             v_dim_size=4096,
             metadata=md,
         )
-        g, beta = gdn.fused_gdn_gating(impl.A_log, a, b, impl.dt_bias)
+        q = q.view(1, -1, 16, 128)
+        k = k.view(1, -1, 16, 128)
+        prepared = prepare(q, k, impl.A_log, a, b, impl.dt_bias) if prepare else None
+        g = beta = None
+        if prepared is None:
+            g, beta = gdn.fused_gdn_gating(impl.A_log, a, b, impl.dt_bias)
         _chunk(
             ops,
-            q.view(1, -1, 16, 128),
-            k.view(1, -1, 16, 128),
+            q,
+            k,
             v.view(1, -1, 32, 128),
             g,
             beta,
@@ -131,6 +203,7 @@ def install_gdn(impl, ops):
             dst,
             reset,
             core_attn_out.unsqueeze(0),
+            prepared=prepared,
         )
         return core_attn_out
 
