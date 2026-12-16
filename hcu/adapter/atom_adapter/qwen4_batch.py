@@ -35,7 +35,9 @@ def _record_lengths(module):
 
     @wraps(original_prefill)
     def finish_prefill(self, batch, attn_metadata, running_bs, running_tokens):
-        result = original_prefill(self, batch, attn_metadata, running_bs, running_tokens)
+        result = original_prefill(
+            self, batch, attn_metadata, running_bs, running_tokens
+        )
         count = batch.total_seqs_num_prefill
         lengths = ()
         if (
@@ -54,7 +56,9 @@ def _record_lengths(module):
     original_decode = builder.finish_decode
 
     @wraps(original_decode)
-    def finish_decode(self, batch, attn_metadata, running_bs, running_tokens, max_seqlen_q):
+    def finish_decode(
+        self, batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
+    ):
         result = original_decode(
             self, batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
@@ -143,6 +147,7 @@ def _hyper_connection(original):
 def _patch_gdn(module):
     import torch
     from aiter.jit.utils.chip_info import get_gfx
+
     from atom.model_ops.fla_ops.chunk import (
         CHUNK_SIZE,
         pop_last_intermediate_states,
@@ -182,11 +187,11 @@ def _patch_gdn(module):
             end = offset + length
             rows = slice(offset, end)
             opts = dict(kwargs)
-            opts["cu_seqlens"] = cu[i:i + 2] - cu[i]
+            opts["cu_seqlens"] = cu[i : i + 2] - cu[i]
             if output is not None:
                 opts["o"] = output[:, rows]
             if initial is not None:
-                opts["initial_state"] = initial[i:i + 1]
+                opts["initial_state"] = initial[i : i + 1]
             if snapshots is not None:
                 # Entries are global destination slots. Slice only the source
                 # chunk index so each request writes its original destinations.
@@ -215,6 +220,7 @@ def _patch_gdn(module):
 def _patch_model(module):
     import torch
     from aiter.jit.utils.chip_info import get_gfx
+
     from atom.model_ops.linear import LinearBase
 
     if get_gfx() != "gfx938":

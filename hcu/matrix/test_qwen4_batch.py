@@ -7,10 +7,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from aiter.tuned_gemm import tgemm
-from atom.utils import forward_context
-
 from adapter.atom_adapter.qwen4_batch import _hyper_connection, _linear, _patch_gdn
+from aiter.tuned_gemm import tgemm
+
+from atom.utils import forward_context
 
 
 def test_packed_prefill():
@@ -49,13 +49,16 @@ def test_packed_prefill():
             expected = x + residual * gate
             assert torch.equal(stream, expected)
             assert torch.equal(raw, expected[:, :1])
-            assert torch.equal(mixed, torch.cat([r + len(r) for r in expected.split(sizes)]))
+            assert torch.equal(
+                mixed, torch.cat([r + len(r) for r in expected.split(sizes)])
+            )
             ctx.attn_metadata.hcu_request_lengths = ()
             assert torch.equal(linear(x), project(x))
 
 
 def test_gdn_chunk_checkpoints():
     from aiter.jit.utils.chip_info import get_gfx
+
     from atom.model_ops.fla_ops.chunk import (
         chunk_gated_delta_rule,
         pop_last_intermediate_states,
@@ -86,14 +89,25 @@ def test_gdn_chunk_checkpoints():
     saved = []
     final = []
     expected = []
-    options = dict(output_final_state=True, keep_intermediate_states=True,
-                   use_qk_l2norm_in_kernel=True)
-    for i, rows, chunk_ids in ((0, slice(0, 15), slice(0, 1)),
-                                (1, slice(15, total), slice(1, 3))):
+    options = {
+        "output_final_state": True,
+        "keep_intermediate_states": True,
+        "use_qk_l2norm_in_kernel": True,
+    }
+    for i, rows, chunk_ids in (
+        (0, slice(0, 15), slice(0, 1)),
+        (1, slice(15, total), slice(1, 3)),
+    ):
         out, state = chunk_gated_delta_rule(
-            q[:, rows], k[:, rows], v[:, rows], g[:, rows], beta[:, rows],
-            initial_state=h0[i:i + 1], cu_seqlens=cu[i:i + 2] - cu[i],
-            state_snapshots=(destinations[chunk_ids], expected_pool), **options,
+            q[:, rows],
+            k[:, rows],
+            v[:, rows],
+            g[:, rows],
+            beta[:, rows],
+            initial_state=h0[i : i + 1],
+            cu_seqlens=cu[i : i + 2] - cu[i],
+            state_snapshots=(destinations[chunk_ids], expected_pool),
+            **options,
         )
         expected.append(out)
         final.append(state)
@@ -101,8 +115,16 @@ def test_gdn_chunk_checkpoints():
     buf = torch.empty_like(v)
     with patch("adapter.atom_adapter.qwen4_batch._lengths", return_value=lengths):
         out, state = native.chunk_gated_delta_rule(
-            q, k, v, g, beta, initial_state=h0, cu_seqlens=cu, o=buf,
-            state_snapshots=(destinations, pooled), **options,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=h0,
+            cu_seqlens=cu,
+            o=buf,
+            state_snapshots=(destinations, pooled),
+            **options,
         )
     assert out.data_ptr() == buf.data_ptr()
     assert torch.equal(out, torch.cat(expected, dim=1))

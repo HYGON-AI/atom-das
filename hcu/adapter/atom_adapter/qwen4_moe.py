@@ -43,7 +43,9 @@ def _down_sum(x, xs, w, scales, ids, probs, out, BLOCK: tl.constexpr):
         act = tl.load(x + route * 512 + k).to(tl.int32)
         weight = tl.load(w + j[:, None] * 512 + k[None, :]).to(tl.int32)
         dot = tl.sum(weight * act[None, :], 1).to(tl.float32)
-        total += dot * tl.load(xs + route) * tl.load(scales + j) * tl.load(probs + route)
+        total += (
+            dot * tl.load(xs + route) * tl.load(scales + j) * tl.load(probs + route)
+        )
     tl.store(out + token * 2048 + n, total)
 
 
@@ -60,6 +62,14 @@ def decode_experts(x, experts, weights, ids, quantized=None):
     mq, ms = per_token_quant_hip(mid, quant_dtype=torch.int8)
     out = x.new_empty((tokens, 2048))
     _down_sum[(2048 // 8, tokens)](
-        mq, ms, experts.w2_weight, experts.w2_weight_scale, ids, weights, out, 8, num_warps=4
+        mq,
+        ms,
+        experts.w2_weight,
+        experts.w2_weight_scale,
+        ids,
+        weights,
+        out,
+        8,
+        num_warps=4,
     )
     return out

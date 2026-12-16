@@ -44,8 +44,17 @@ def _add_out_keyword() -> list[str]:
     if "out" in inspect.signature(original).parameters:
         return []
 
-    def mm(self, inp, weights, bias=None, otype=None, scale_a=None,
-           scale_b=None, scale_c=None, out=None):
+    def mm(
+        self,
+        inp,
+        weights,
+        bias=None,
+        otype=None,
+        scale_a=None,
+        scale_b=None,
+        scale_c=None,
+        out=None,
+    ):
         y = original(self, inp, weights, bias, otype, scale_a, scale_b, scale_c)
         if out is None:
             return y

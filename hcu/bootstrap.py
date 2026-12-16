@@ -30,7 +30,6 @@ _DONE = False
 
 def _install_attrs() -> None:
     import aiter
-
     from compat.aiter.atom_compat import REGISTRY
 
     for name, obj in REGISTRY.items():
@@ -42,7 +41,6 @@ def _install_attrs() -> None:
 
 def _install_submodules() -> None:
     import aiter
-
     from compat.aiter.atom_compat import SUBMODULES
 
     for short, target in SUBMODULES.items():
@@ -155,7 +153,7 @@ def _upstream() -> list[str]:
 
         ok, message = upstream.check()
         return [("" if ok else "WARNING: ") + message]
-    except Exception as exc:  # pragma: no cover - diagnostics must not break startup
+    except Exception as exc:  # noqa: BLE001  # pragma: no cover
         return [f"upstream check skipped: {exc}"]
 
 
