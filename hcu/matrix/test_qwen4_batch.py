@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import torch
 from adapter.atom_adapter.qwen4_batch import _hyper_connection, _linear, _patch_gdn
-from aiter.tuned_gemm import tgemm
+from atom.model_ops.linear import tgemm
 
 from atom.utils import forward_context
 
