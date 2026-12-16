@@ -5,9 +5,9 @@
 # Install (or remove) the startup hook that injects the adapter into every
 # interpreter of this environment.
 #
-# A .pth file is the only place that reaches ATOM's spawned EngineCore
-# processes, which never pass through our entrypoint; see
-# docs/decisions/0002-compat-strategy.md.
+# A .pth file covers all ATOM launches, including spawned EngineCore
+# processes. For a shared environment use the dedicated Qwen4 launchers.
+# For the original strategy see docs/decisions/0002-compat-strategy.md.
 #
 # The .pth imports a small module next to it rather than naming this directory
 # directly, because a `.pth` line is one statement: `import bootstrap` would

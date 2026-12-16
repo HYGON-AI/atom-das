@@ -11,18 +11,18 @@ The tested stack includes SGLang 0.5.22, hcu-adapter g69cd04,
 hcu-sglang-plugin g92ca9a, HCU FlyDSL 0.5.4, Python 3.12 and DTK 26.10.
 The launcher needs both HCU packages and does not require a global ATOM
 installation. Allow at least 20 GiB of locked host memory for INT8 PLE.
-For the tested AITER source setup, point `AITER_ROOT` at a compatible
-aiter-das checkout. Use the image's matching prebuilt extensions.
+Use the image's AITER package and matching prebuilt extensions. The tested
+Python sources match aiter-das main at `f946acd`. Keep development checkouts
+of AITER off PYTHONPATH. See [local dispatch](qwen4-w8a8.md#local-aiter-adapter)
+for the optional BF16 table and library checks.
 
 ## Launch
 
-Run in the container from the atom-das root. Set `MODEL` to the checkpoint,
-`CARD` to an idle device and `AITER_ROOT` to the aiter-das tree.
+Run in the container from the atom-das root. Set `MODEL` to the checkpoint
+and `CARD` to an idle device.
 
 ```bash
 export HIP_VISIBLE_DEVICES="${CARD:?}" OMP_NUM_THREADS=4
-export PYTHONPATH="${AITER_ROOT:?}${PYTHONPATH:+:$PYTHONPATH}"
-export MOE_C_DIR="$AITER_ROOT/3rdparty/moe_c"
 export AITER_JIT_DIR="$(mktemp -d)"
 ln -s /usr/local/lib/python3.12/site-packages/aiter/jit/*.so "$AITER_JIT_DIR/"
 export SGLANG_WARMUP_TIMEOUT=1200

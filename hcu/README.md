@@ -1,14 +1,14 @@
 # hcu — the HCU adaptation layer
 
-This [Apache-2.0](LICENSE) adaptation layer runs the ATOM tree at the repository
+This adaptation layer runs the ATOM tree at the repository
 root with AITER as shipped on Hygon HCU (DTK/HIP). See the
-[third-party notices](../THIRD_PARTY_NOTICES.md) for changes to upstream files.
+[third-party notices](../THIRD_PARTY_NOTICES.md) for the Apache-2.0 and MIT files.
 
 ## How it works
 
 ATOM imports `aiter` at module scope in 228 files, and several of those imports
 sit on the path of every model — even a dense one. So the adaptation happens at
-**interpreter start**, through a `.pth` file that imports `bootstrap.py`:
+**interpreter start**, when the launcher imports `bootstrap.py`.
 
 ```
 hcu/bootstrap.py            installs everything, in order, once per process
@@ -20,14 +20,16 @@ hcu/matrix/                     reference tests, eager and against sglang
 hcu/patches/                    out-of-tree patches, if ever needed
 ```
 
-EngineCore is a spawned subprocess and never passes through our entrypoint, so
-a `.pth` hook is the only place that covers every interpreter in the container.
-`docs/decisions/0002-compat-strategy.md` explains the choice.
+EngineCore inherits PYTHONPATH from its parent. The Qwen4 W8A8 standalone
+and SGLang launchers use private startup directories, so other clients of
+the installed AITER package keep their regular environment. For other
+models the original environment-wide `.pth` hook is available in dedicated
+containers. See `docs/decisions/0002-compat-strategy.md`.
 
 ## Design rules
 
-1. **Additive only.** A name aiter already provides is never replaced, so a
-   newer aiter silently takes over and the shim becomes dead code.
+1. **Prefer native operators.** The compatibility registry adds missing names.
+   Signature adapters handle older interfaces inside the ATOM process.
 2. **Trigger, not policy.** Each replacement installs only when the installed
    aiter lacks what ATOM needs; it checks the signature or the capability probe
    rather than a version string.
@@ -64,6 +66,7 @@ repository root; the pin check follows it.
 | Model | Target | State |
 |---|---|---|
 | Qwen3-0.6B | gfx936, gfx938 | runs end to end; token-aligned with the sglang baseline |
+| Qwen4-35B-A3B (W8A8, TP1) | gfx938 | standalone FP8 KV and dual-plugin SGLang BF16 KV with stock AITER |
 | Qwen4-35B-A3B (BF16, TP2) | gfx938 | eager inference with a per-request projection option for mixed batches |
 
 On gfx938, a packed Qwen4 prefill can change the BF16 projection of a prompt
