@@ -37,6 +37,9 @@ a `.pth` hook is the only place that covers every interpreter in the container.
 4. **Observable.** `aiter.__atom_compat_added__` lists exactly what was
    injected, per category.
 
+See the [Qwen4-35B W8A8 runbook](docs/runbooks/qwen4-w8a8.md) for the
+opt-in INT8 PLE and MTP deployment on a single gfx936 or gfx938 card.
+
 ## Quick start
 
 The scripts need the interpreter ATOM itself runs on (3.10+; the container has
@@ -58,11 +61,15 @@ repository root; the pin check follows it.
 | Model | Target | State |
 |---|---|---|
 | Qwen3-0.6B | gfx936, gfx938 | runs end to end; token-aligned with the sglang baseline |
-| Qwen4-35B-A3B (bf16, TP2) | gfx938 | loads and serves; output is not yet correct |
+| Qwen4-35B-A3B (BF16, TP2) | gfx938 | eager inference with a per-request projection option for mixed batches |
 
-Qwen4's startup path is complete — RoPE (partial, mRoPE), QK RMSNorm, fused
-routing, QSA probes, split-K — and each of those pieces was checked numerically
-against transformers 5.19 or a reference implementation. The remaining
-divergence is in the per-token path (a single-token prompt is already wrong),
-not in long-context attention; `docs/` and `../work/DEVLOG.md` in the
-development checkout carry the evidence.
+On gfx938, a packed Qwen4 prefill can change the BF16 projection of a prompt
+when a second request changes the GEMM row count. To preserve the single-request
+projection geometry, launch with `ATOM_HCU_QWEN4_REQUEST_SHAPES=1`,
+`--tensor-parallel-size 2 --level 0 --enforce-eager`. This option runs the
+BF16 dense projections and hyper-connections per request in packed prefill
+and one-token-per-request decode.
+When packed prefill crosses the 64-token GDN threshold for a short
+request, its chunked recurrence also runs at the original request length.
+QSA and routed experts still consume the packed batch. The extra launches
+increase mixed-prefill latency. The option defaults to off.
