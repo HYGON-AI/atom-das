@@ -12,11 +12,8 @@ def test_shared_expert_router(dtype, renormalize):
     import aiter
     from atom.model_ops.triton_topk_softmax import triton_topk_softmax
 
-    if (
-        aiter.topk_softmax.__module__ != "aiter.ops.moe_op"
-        or getattr(aiter, "get_gfx_runtime", lambda: None)() != "gfx938"
-    ):
-        pytest.skip("requires shared-expert routing from AITER on gfx938")
+    if aiter.get_gfx_runtime() != "gfx938":
+        pytest.skip("requires gfx938")
     torch.manual_seed(42)
     logits = torch.randn(4096, 257, device="cuda", dtype=dtype)
     weights = torch.empty(4096, 9, device=logits.device, dtype=torch.float32)

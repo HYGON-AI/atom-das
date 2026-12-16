@@ -22,18 +22,8 @@ routed. Dropping any of them would change which experts receive the tokens --
 which is why ``signature_compat`` is the wrong place for this and the fix is a
 router here.
 
-**No new kernel.** ATOM already ships the extended semantics in
-``atom.model_ops.triton_topk_softmax`` -- one Triton program per token, and by
-its own docstring bit-identical to AITER apart from rows containing NaN logits.
-So this module only decides which implementation runs:
-
-* the plain call (no shared experts, no row bound) stays on aiter-das' own
-  kernel, untouched;
-* the extended call goes to ATOM's Triton kernel.
-
-``token_expert_indices`` is the one output the Triton path does not produce.
-ATOM allocates it with ``torch.empty`` and never reads it; it is zeroed here so
-that the buffer is at least deterministic if something ever does.
+The plain five-argument call keeps the stock AITER kernel. Extended routing
+uses the local expert router, including the token-to-expert mapping.
 """
 
 from __future__ import annotations
@@ -143,16 +133,15 @@ def topk_softmax(
             "num_fused_shared_experts": int(num_fused_shared_experts),
         },
     )
-    from atom.model_ops.triton_topk_softmax import triton_topk_softmax
+    from .expert_routing import route
 
-    triton_topk_softmax(
+    route(
         topk_weights,
         topk_ids,
+        token_expert_indices,
         gating_output,
-        int(num_fused_shared_experts),
         num_valid_rows,
-        renormalize=bool(need_renorm),
+        need_renorm,
+        0,
+        shared=num_fused_shared_experts,
     )
-    if token_expert_indices is not None:
-        # Not an output of the Triton kernel; see the module docstring.
-        token_expert_indices.zero_()

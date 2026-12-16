@@ -16,6 +16,9 @@ def _patch(module):
         return None
     if "prepared" not in inspect.signature(module.fused_moe).parameters:
         return None
+    from adapter.aiter_adapter.moe.layout import fused_moe
+
+    module.fused_moe = fused_moe
     cls = module.UnquantizedFusedMoEMethod
     original = cls.process_weights_after_loading
     if getattr(original, "__atom_raw_bf16__", False):

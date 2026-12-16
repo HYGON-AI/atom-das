@@ -19,6 +19,7 @@ quantized dtype with no scale stays a hard error instead of inventing a number.
 
 from __future__ import annotations
 
+import torch
 from aiter.ops.cache import reshape_and_cache as _reshape_and_cache
 from aiter.ops.cache import reshape_and_cache_flash as _reshape_and_cache_flash
 
@@ -53,6 +54,11 @@ def reshape_and_cache(
     v_scale=None,
     asm_layout: bool = False,
 ):
+    if kv_cache_dtype in ("bf16", "fp16"):
+        dtype = torch.bfloat16 if kv_cache_dtype == "bf16" else torch.float16
+        if any(t.dtype != dtype for t in (key, value, key_cache, value_cache)):
+            raise ValueError("cache dtype must match the unquantized input")
+        kv_cache_dtype = "auto"
     k_scale, v_scale = _scales(kv_cache_dtype, k_scale, v_scale)
     return _reshape_and_cache(
         key,
@@ -77,11 +83,14 @@ def reshape_and_cache_flash(
     k_scale=None,
     v_scale=None,
 ):
-    if k_scale is None or v_scale is None:
-        raise ValueError(
-            "reshape_and_cache_flash takes tensor scales; that path is not used "
-            "by the MHA backend hcu brings up."
-        )
+    for scale in (k_scale, v_scale):
+        if (
+            not isinstance(scale, torch.Tensor)
+            or scale.dtype != torch.float32
+            or scale.device != key.device
+            or not scale.numel()
+        ):
+            raise ValueError("FLASH cache writes require FP32 scales on the input device")
     return _reshape_and_cache_flash(
         key,
         value,

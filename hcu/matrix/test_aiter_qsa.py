@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Run after HCU bootstrap with the matching aiter-das checkout."""
+"""Run after HCU bootstrap with the image AITER package."""
 
 import pytest
 import torch

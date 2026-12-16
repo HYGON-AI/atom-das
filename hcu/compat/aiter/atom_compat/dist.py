@@ -7,18 +7,15 @@ from __future__ import annotations
 
 
 def get_prefill_context_model_parallel_rank() -> int:
-    """Rank within a prefill context-parallel (PCP) group.
+    from aiter.dist import parallel_state
 
-    aiter-das has no PCP, and neither does our deployment: PCP only splits a
-    single long prefill across ranks, and ATOM takes the ``rank == 0`` branch
-    when the feature is off. Returning 0 keeps every caller on that branch.
-    """
-    return 0
+    return getattr(getattr(parallel_state, "_PCP", None), "rank_in_group", 0)
 
 
 def get_prefill_context_model_parallel_world_size() -> int:
-    """See :func:`get_prefill_context_model_parallel_rank`."""
-    return 1
+    from aiter.dist import parallel_state
+
+    return getattr(getattr(parallel_state, "_PCP", None), "world_size", 1)
 
 
 def get_pcp_group():

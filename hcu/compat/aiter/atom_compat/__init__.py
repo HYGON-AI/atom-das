@@ -18,12 +18,16 @@ Three kinds of entry live here:
 
 from __future__ import annotations
 
+from aiter.ops.triton import unified_attention
+
 from . import cache_root as cache_ops, chip_info, dist, flydsl_shim, fp4, ops_shim, topk
 
 # Attributes ATOM pulls directly off the ``aiter`` package.
 REGISTRY = {
     "get_gfx_runtime": chip_info.get_gfx_runtime,
     "topk_select": topk.topk_select,
+    "top_k_per_row_prefill": topk.top_k_per_row_prefill,
+    "top_k_per_row_decode": topk.top_k_per_row_decode,
     "topk_gating": topk.topk_gating,
     # aiter re-exports a handful of ops at package level; ATOM imports several
     # of these straight off `aiter`, so they need the same treatment.
@@ -38,6 +42,7 @@ REGISTRY = {
 
 # Modules ATOM imports as ``aiter.<name>``.
 SUBMODULES = {
+    "ops.triton._triton_kernels.attention.mla": "adapter.aiter_adapter.attention.mla",
     "rotary_embedding": "compat.aiter.atom_compat.rope",
     "ops.flydsl.moe_common": "compat.aiter.atom_compat.flydsl_shim",
     # Qwen4's QSA guard reads `.PAGE_SIZE` off this module; the finder's stub
@@ -64,6 +69,7 @@ SUBMODULES = {
 
 # Attributes on existing submodules. Injected only when absent.
 MODULE_ATTRS = {
+    "aiter.ops.triton.attention": {"unified_attention": unified_attention},
     "aiter.ops.shuffle": ops_shim.SHUFFLE,
     "aiter.ops.topk": ops_shim.TOPK,
     "aiter.ops.cache": ops_shim.CACHE,

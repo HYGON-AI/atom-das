@@ -1,51 +1,56 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-# SPDX-License-Identifier: Apache-2.0
-
-"""`aiter.utility.fp4_utils` additions."""
-
-from __future__ import annotations
+# SPDX-License-Identifier: MIT
+"""Byte-exact MXFP4 and E8M0 conversions used by ATOM."""
 
 import torch
-
-# OCP MX FP4 (E2M1): 1 sign, 2 exponent, 1 mantissa. Magnitude table indexed by
-# the low three bits; exponent bias is 1, so 0b001..0b111 are 0.5 .. 6.0 and
-# 0b000 is zero (there is no subnormal).
-_E2M1_MAG = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+from torch import Tensor
+from aiter.utility import dtypes
 
 
-def e8m0_to_f32(x: torch.Tensor) -> torch.Tensor:
-    """Decode E8M0 exponent bytes into float32.
+def e8m0_to_f32(x: Tensor) -> Tensor:
+    """Decode unsigned MX scale bytes. 0 encodes 2^-127 and 255 is NaN."""
+    if x.dtype not in (torch.uint8, torch.int8, dtypes.fp8_e8m0):
+        raise TypeError("expected E8M0 scale bytes")
+    code = x.view(torch.uint8).to(torch.int32)
+    bits = torch.where(code == 0, 0x00400000, code << 23)
+    return torch.where(code == 255, 0x7FC00000, bits).view(torch.float32)
 
-    E8M0 stores a scale as a bare biased exponent: value == 2 ** (byte - 127).
-    aiter-das ships the MXFP4 pack/unpack path but not this decoder, and ATOM
-    uses it on a weight-scale tensor before casting to bf16.
+
+def f32_to_e8m0(x: Tensor) -> Tensor:
+    """Encode nonnegative FP32 scales with nearest-even rounding.
+
+    The significand retains only its leading one, so a normal halfway
+    value rounds up. Saturate zero/underflow to the smallest scale and
+    encode negative inputs, overflow and nonfinite values as NaN.
     """
-    b = x.to(torch.int32)
-    out = torch.ldexp(torch.ones_like(b, dtype=torch.float32), b - 127)
-    return out
+    if x.dtype != torch.float32:
+        raise TypeError("expected FP32 scales")
+    bits = x.view(torch.int32)
+    exp = (bits >> 23) & 255
+    frac = bits & 0x007FFFFF
+    rounded = exp + (frac >= torch.where(exp == 0, 0x00600000, 0x00400000))
+    return torch.where(x < 0, 255, rounded.clamp_max(255)).to(torch.uint8)
 
 
-def mxfp4_to_f32(x: torch.Tensor) -> torch.Tensor:
-    """Unpack MXFP4 pairs (one byte holds two values, low nibble first).
+def mxfp4_to_f32(x: Tensor, packed: bool = True) -> Tensor:
+    """Unpack E2M1 pairs low nibble first, retaining the sign of zero.
 
-    Returns float32 with a trailing dimension of ``2 * x.shape[-1]``, matching
-    how aiter's unpacker pairs with ``e8m0_to_f32`` scales.
+    With packed=False each byte contains one low nibble.
     """
-    b = x.to(torch.uint8).to(torch.int32)
-    mag = torch.tensor(_E2M1_MAG, dtype=torch.float32, device=x.device)
-
-    lo = b & 0xF
-    hi = (b >> 4) & 0xF
-
-    def decode(nib: torch.Tensor) -> torch.Tensor:
-        sign = torch.where((nib & 0x8) != 0, -1.0, 1.0)
-        return sign * mag[nib & 0x7]
-
-    out = torch.stack((decode(lo), decode(hi)), dim=-1)
-    return out.reshape(*x.shape[:-1], -1)
+    if x.ndim == 0 or x.dtype not in (torch.uint8, torch.int8, dtypes.fp4x2):
+        raise TypeError("expected an array of E2M1 bytes")
+    b = x.view(torch.uint8)
+    if packed:
+        b = torch.stack((b, b >> 4), dim=-1).flatten(-2)
+    n = b.to(torch.int32)
+    mag = n & 7
+    # Normal codes have a one-bit mantissa and exponent bias one.
+    bits = torch.where(mag < 2, mag * 0x3F000000, (mag + 252) << 22)
+    return (bits | ((n & 8) << 28)).view(torch.float32)
 
 
 FP4_UTILS = {
     "e8m0_to_f32": e8m0_to_f32,
+    "f32_to_e8m0": f32_to_e8m0,
     "mxfp4_to_f32": mxfp4_to_f32,
 }
