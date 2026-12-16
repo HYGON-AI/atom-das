@@ -3,6 +3,7 @@
 
 """Per-layer dispatch for the single-request gfx938 W8A8 prefill paths."""
 
+import os
 from functools import wraps
 
 import torch
@@ -96,16 +97,19 @@ def install_qsa(attention, ops):
 
 
 def _chunk(ops, q, k, v, g, beta, state, src, dst, reset, out, *, prepared=None):
-    """Use ATOM's triangular solve, WY merge and output projection."""
+    """Use ATOM's triangular solve and the available WY/output backend."""
     from atom.model_ops.fla_ops import chunk
 
     t = q.shape[1]
+    scores = None
     if prepared is None:
         q = chunk.l2norm_fwd(q.contiguous())
         k = chunk.l2norm_fwd(k.contiguous())
         g, A = chunk.fused_cumsum_kkt(g, k, beta, chunk_size=64)
     else:
-        q, k, g, beta, A = prepared
+        q, k, g, beta, A = prepared[:5]
+        if len(prepared) == 6:
+            scores = prepared[5]
     inverse = torch.empty((1, t, 32, 16), device=k.device, dtype=torch.float32)
     chunk.solve_tril_16x16_kernel[((t + 15) // 16, 32)](
         A=A,
@@ -118,6 +122,22 @@ def _chunk(ops, q, k, v, g, beta, state, src, dst, reset, out, *, prepared=None)
         USE_TMA=False,
         DOT_PRECISION="ieee",
     )
+    if scores is not None:
+        return ops.gdn_wy_output(
+            q,
+            k,
+            v.contiguous(),
+            g,
+            beta,
+            A,
+            inverse,
+            scores,
+            state,
+            src,
+            dst,
+            reset,
+            out,
+        )
     w, u = chunk.fused_merge_recompute(
         k, v.contiguous(), beta, g, A, inverse, chunk_size=64
     )
@@ -132,6 +152,12 @@ def install_gdn(impl, ops):
         return
     original = impl.forward
     prepare = vars(ops).get("gdn_prepare") if ops is not None else None
+
+    fused = (
+        prepare is not None
+        and "gdn_wy_output" in vars(ops)
+        and os.getenv("ATOM_HCU_QWEN4_GDN_WY", "1") == "1"
+    )
 
     @wraps(original)
     def forward(mixed_qkv, b, a, core_attn_out, layer_name):
@@ -187,7 +213,12 @@ def install_gdn(impl, ops):
         )
         q = q.view(1, -1, 16, 128)
         k = k.view(1, -1, 16, 128)
-        prepared = prepare(q, k, impl.A_log, a, b, impl.dt_bias) if prepare else None
+        if fused and q.size(1) <= 512:
+            prepared = prepare(q, k, impl.A_log, a, b, impl.dt_bias, with_scores=True)
+        else:
+            prepared = (
+                prepare(q, k, impl.A_log, a, b, impl.dt_bias) if prepare else None
+            )
         g = beta = None
         if prepared is None:
             g, beta = gdn.fused_gdn_gating(impl.A_log, a, b, impl.dt_bias)

@@ -61,7 +61,10 @@ def test_mqa_selection(m, cols, monkeypatch):
 
 @pytest.mark.parametrize("m", [125, 512])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_gdn_replay(m, dtype):
+@pytest.mark.parametrize("fused", [False, True])
+def test_gdn_replay(m, dtype, fused):
+    if fused and "gdn_wy_output" not in vars(ops):
+        pytest.skip("requires fused GDN output")
     from atom.model_ops.attention_gdn import fused_gdn_gating
 
     torch.manual_seed(35)
@@ -78,7 +81,8 @@ def test_gdn_replay(m, dtype):
     out = torch.empty_like(v)
 
     def run():
-        prepared = ops.gdn_prepare(q, k, log, a, b, bias)
+        kwargs = {"with_scores": True} if fused else {}
+        prepared = ops.gdn_prepare(q, k, log, a, b, bias, **kwargs)
         assert prepared is not None
         return _chunk(
             ops,
