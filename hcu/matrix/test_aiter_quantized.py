@@ -10,8 +10,8 @@ import torch
 
 
 pytestmark = pytest.mark.skipif(
-    "moe_w8a8_decode" not in vars(aiter) or aiter.get_gfx_runtime() != "gfx938",
-    reason="requires the matching gfx938 AITER build",
+    aiter.get_gfx_runtime() != "gfx938",
+    reason="requires gfx938",
 )
 
 

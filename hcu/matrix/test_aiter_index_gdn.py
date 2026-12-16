@@ -6,11 +6,11 @@ from types import SimpleNamespace
 import aiter
 import pytest
 import torch
+from adapter.aiter_adapter import qwen4_prefill as ops
 from adapter.atom_adapter.qwen4_prefill import _chunk, install_mqa
 
-ops = vars(aiter).get("qwen4_prefill")
 pytestmark = pytest.mark.skipif(
-    ops is None or "mqa_logits" not in vars(ops) or aiter.get_gfx_runtime() != "gfx938",
+    aiter.get_gfx_runtime() != "gfx938",
     reason="requires the gfx938 index and GDN operators",
 )
 

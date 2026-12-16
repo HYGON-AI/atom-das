@@ -19,8 +19,10 @@ from atom.model_ops.linear import MergedReplicatedLinear
 from atom.model_ops.triton_topk_softmax import triton_topk_softmax
 
 
-# Older wheels lack the dense decode op and route through ATOM's kernels.
+# Use the native ABI when available and the local dense decoder on gfx938.
 _decode = vars(aiter).get("moe_w8a8_decode")
+if _decode is None and get_gfx() == "gfx938":
+    from adapter.aiter_adapter.moe.moe_w8a8_decode import moe_w8a8_decode as _decode
 
 
 def _decode_aiter(x, experts, weights, ids, quantized=None):

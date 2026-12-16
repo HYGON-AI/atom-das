@@ -6,13 +6,14 @@ from types import SimpleNamespace
 import aiter
 import pytest
 import torch
+from adapter.aiter_adapter import qwen4_prefill as ops
 
 from adapter.atom_adapter.qwen4_prefill import _chunk, install_qsa
 
 
 pytestmark = pytest.mark.skipif(
-    "qwen4_prefill" not in vars(aiter) or aiter.get_gfx_runtime() != "gfx938",
-    reason="requires matching gfx938 AITER prefill kernels",
+    aiter.get_gfx_runtime() != "gfx938",
+    reason="requires gfx938 prefill kernels",
 )
 
 
@@ -49,7 +50,7 @@ def test_gdn_chunk(m, reset):
     )
     expected = state.clone().index_copy_(0, dst, final)
     out = _chunk(
-        aiter.qwen4_prefill,
+        ops,
         q,
         k,
         v,
@@ -81,7 +82,7 @@ def test_attention_dispatch():
     ref = Qwen4ExpAttention._attend(layer, *args)
     marker = object()
     layer._attend = lambda *args: marker
-    install_qsa(layer, aiter.qwen4_prefill)
+    install_qsa(layer, ops)
     assert torch.equal(layer._attend(*args), ref)
     assert layer._attend(*args[:4], 1) is marker
     layer.k_scale_cache = None
@@ -96,7 +97,7 @@ def test_gdn_declines_before_writing_state(monkeypatch):
     impl = object.__new__(gdn.GatedDeltaNet)
     marker = object()
     object.__setattr__(impl, "forward", lambda *args: marker)
-    install_gdn(impl, aiter.qwen4_prefill)
+    install_gdn(impl, ops)
     metadata = SimpleNamespace(
         num_prefills=1,
         num_decodes=0,
