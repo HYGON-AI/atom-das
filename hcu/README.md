@@ -40,6 +40,9 @@ a `.pth` hook is the only place that covers every interpreter in the container.
 See the [Qwen4-35B W8A8 runbook](docs/runbooks/qwen4-w8a8.md) for the
 opt-in INT8 PLE and MTP deployment on a single gfx936 or gfx938 card.
 
+For SGLang with both HCU and ATOM plugins on gfx938, use the dedicated
+[Qwen4 W8A8 SGLang launcher](docs/runbooks/sglang-qwen4.md).
+
 ## Quick start
 
 The scripts need the interpreter ATOM itself runs on (3.10+; the container has
