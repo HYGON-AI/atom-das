@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 import torch
 
-from . import pa_metadata, topk_per_row
+from . import pa_metadata, topk
 
 _NOT_PORTED = (
     "{name} is not ported to HCU yet. It lives on a path this project has not "
@@ -42,8 +42,8 @@ def interleave_gate_up_rows(t: torch.Tensor) -> torch.Tensor:
     while the fused gate/up GEMM wants them interleaved row-pair by row-pair:
     ``[gate0, up0, gate1, up1, ...]``. Works for any trailing ranks.
     """
-    if t.shape[0] % 2:
-        raise ValueError(f"interleave_gate_up_rows: leading dim must be even, got {t.shape[0]}")
+    if not t.ndim or t.shape[0] % 2:
+        raise ValueError("interleave_gate_up_rows: expected an even number of gate/up rows")
     n = t.shape[0] // 2
     out = t.new_empty(t.shape)
     out[0::2] = t[:n]
@@ -69,11 +69,9 @@ TOPK = {
     "_FLYDSL_USE_HERD": False,
     "_FLYDSL_HERD_MIN_M": 0,
     "_FLYDSL_HERD_MAX_M": 0,
-    # The kernel exists in `aiter.ops.topk_per_row`, which aiter-das does not
-    # re-export from `aiter.ops.topk` -- and the argument order differs.
-    # `topk_per_row` takes ATOM's order and forwards; see its docstring.
-    "top_k_per_row_prefill": topk_per_row.top_k_per_row_prefill,
-    "top_k_per_row_decode": topk_per_row.top_k_per_row_decode,
+    # ATOM passes explicit windows and strides, including packed decode.
+    "top_k_per_row_prefill": topk.top_k_per_row_prefill,
+    "top_k_per_row_decode": topk.top_k_per_row_decode,
 }
 
 
@@ -105,8 +103,16 @@ ATTENTION = {
 # --------------------------------------------------------------------------
 # aiter.ops.cache
 # --------------------------------------------------------------------------
+def concat_and_cache_mla(
+    kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype="auto", scale=None
+):
+    from adapter.aiter_adapter.attention.mla_cache import write_mla
+
+    write_mla(kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale)
+
+
 CACHE = {
-    "concat_and_cache_mla": _refuse("concat_and_cache_mla"),
+    "concat_and_cache_mla": concat_and_cache_mla,
     "cp_gather_indexer_k_quant_cache": _refuse("cp_gather_indexer_k_quant_cache"),
     "indexer_k_quant_and_cache": _refuse("indexer_k_quant_and_cache"),
 }

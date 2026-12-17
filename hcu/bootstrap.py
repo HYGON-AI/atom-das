@@ -9,8 +9,8 @@ this from a ``.pth`` file, or import it at the top of the entrypoint.
 
 Design rules:
 
-* additive only -- an attribute aiter already has is never replaced, so a
-  newer aiter-das silently takes over;
+* additive registry -- existing names stay in place. Separate compatibility
+  adapters check signatures before wrapping older interfaces.
 * no ``sys.modules['aiter']`` replacement -- that breaks ``isinstance`` across
   modules and hides the real module from a debugger;
 * observable -- ``aiter.__atom_compat_added__`` lists what was actually injected.
@@ -19,6 +19,7 @@ Design rules:
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import sys
 
 _INJECTED_ATTRS: list[str] = []
@@ -29,7 +30,6 @@ _DONE = False
 
 def _install_attrs() -> None:
     import aiter
-
     from compat.aiter.atom_compat import REGISTRY
 
     for name, obj in REGISTRY.items():
@@ -41,12 +41,19 @@ def _install_attrs() -> None:
 
 def _install_submodules() -> None:
     import aiter
-
     from compat.aiter.atom_compat import SUBMODULES
 
     for short, target in SUBMODULES.items():
         full = f"aiter.{short}"
         if full in sys.modules or hasattr(aiter, short):
+            continue
+        if (
+            short in (
+                "ops.fused_qk_rmsnorm_group_quant",
+                "ops.triton._triton_kernels.attention.mla",
+            )
+            and importlib.util.find_spec(full) is not None
+        ):
             continue
         mod = importlib.import_module(target)
         sys.modules[full] = mod
@@ -104,11 +111,13 @@ def install(force: bool = False) -> dict[str, list[str]]:
     attn_fixes = attention_adapter.install()
     topk_fixes = topk_adapter.install()
 
-    from adapter.atom_adapter import h2d, moe_layout, qsa_split
+    from adapter.atom_adapter import h2d, moe_layout, qsa_split, qwen4_batch, qwen4_w8a8
 
     h2d_fixes = h2d.install()
     moe_fixes = moe_layout.install()
     qsa_fixes = qsa_split.install()
+    qwen4_batch_fixes = qwen4_batch.install()
+    qwen4_w8a8_fixes = qwen4_w8a8.install()
     jit_fixes = jit_compat.install()
     gemm_fixes = tuned_gemm_compat.install()
     finder_added = finder.install()
@@ -125,6 +134,8 @@ def install(force: bool = False) -> dict[str, list[str]]:
     summary["atom_h2d"] = h2d_fixes
     summary["atom_moe"] = moe_fixes
     summary["atom_qsa"] = qsa_fixes
+    summary["atom_qwen4_batch"] = qwen4_batch_fixes
+    summary["atom_qwen4_w8a8"] = qwen4_w8a8_fixes
     summary["jit"] = jit_fixes
     summary["tuned_gemm"] = gemm_fixes
     summary["finder"] = [str(finder_added)]
@@ -145,7 +156,7 @@ def _upstream() -> list[str]:
 
         ok, message = upstream.check()
         return [("" if ok else "WARNING: ") + message]
-    except Exception as exc:  # pragma: no cover - diagnostics must not break startup
+    except Exception as exc:  # noqa: BLE001  # pragma: no cover
         return [f"upstream check skipped: {exc}"]
 
 

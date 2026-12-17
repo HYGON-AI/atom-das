@@ -18,4 +18,7 @@ export ATOM_ROOT="${ATOM_ROOT:-$repo_root}"
 python "$hcu/scripts/upstream.py" >&2 || true
 
 export PYTHONPATH="$hcu:$ATOM_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+if [[ "${ATOM_HCU_QWEN4_W8A8:-0}" == 1 ]]; then
+  export PYTHONPATH="$hcu/scripts/standalone:$PYTHONPATH"
+fi
 exec python -m atom.entrypoints.openai_server "$@"

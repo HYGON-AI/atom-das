@@ -154,8 +154,6 @@ def _unified_attention_kernel(
     # Uniform KV length across the block would over-read padding rows; clamp per
     # token instead: causal reaches context_len + q_pos + 1 keys at most.
     kv_len = context_len + tl.max(q_pos, axis=0) + 1
-    if SLIDING:
-        kv_len = tl.minimum(kv_len, context_len + tl.max(q_pos, axis=0) + 1)
     num_tiles = tl.cdiv(kv_len, TILE)
 
     bt_row = block_table_ptr + seq * bt_stride
@@ -212,7 +210,7 @@ def _unified_attention_kernel(
 
         allowed = kpos[None, :] <= (context_len + q_pos[:, None])
         if SLIDING:
-            allowed = allowed & (kpos[None, :] > (context_len + q_pos[:, None] - WINDOW_LEFT))
+            allowed = allowed & (kpos[None, :] >= (context_len + q_pos[:, None] - WINDOW_LEFT))
         # A finite floor, not -inf: a fully-masked row would make
         # ``-inf - (-inf)`` in the running max below, i.e. NaN, and one NaN
         # row poisons the whole tile.
@@ -320,10 +318,25 @@ def unified_attention(
     # flash:   [blocks, block_size, kv_heads, head_dim]
     num_q_heads = q.shape[1]
     if shuffled_kv_cache:
-        num_kv_heads, block_size = k.shape[1], k.shape[3]
+        if k.ndim != 5 or v.ndim != 5:
+            raise ValueError("SHUFFLE requires five-dimensional K and V")
+        blocks, num_kv_heads, groups, block_size, pack = k.shape
+        if (
+            pack != 16 // q.element_size()
+            or k.dtype != q.dtype
+            or v.dtype != q.dtype
+            or groups * pack != q.shape[2]
+            or block_size % pack
+            or v.shape != (blocks, num_kv_heads, block_size // pack, q.shape[2], pack)
+        ):
+            raise ValueError("incompatible SHUFFLE K/V cache shape or dtype")
+        if out.dtype != q.dtype:
+            raise NotImplementedError("quantized SHUFFLE output is unsupported")
     else:
+        if k.ndim != 4 or v.ndim != 4:
+            raise ValueError("FLASH requires four-dimensional K and V")
         num_kv_heads, block_size = k.shape[2], k.shape[1]
-    if num_q_heads % num_kv_heads:
+    if not num_kv_heads or num_q_heads % num_kv_heads:
         raise NotImplementedError(
             f"aiter_adapter.unified_attention: {num_q_heads} query heads do not "
             f"divide {num_kv_heads} KV heads"
@@ -332,13 +345,7 @@ def unified_attention(
     head_dim = q.shape[2]
 
     if shuffled_kv_cache:
-        item = q.element_size()
-        if 16 % item:
-            raise NotImplementedError(
-                f"aiter_adapter.unified_attention: SHUFFLE pack needs 16 bytes per "
-                f"group, got itemsize {item}"
-            )
-        x = 16 // item
+        x = pack
         k_s = k.stride()
         v_s = v.stride()
     else:
