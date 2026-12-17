@@ -72,10 +72,18 @@ repository root; the pin check follows it.
 On gfx938, a packed Qwen4 prefill can change the BF16 projection of a prompt
 when a second request changes the GEMM row count. To preserve the single-request
 projection geometry, launch with `ATOM_HCU_QWEN4_REQUEST_SHAPES=1`,
-`--tensor-parallel-size 2 --level 0 --enforce-eager`. This option runs the
-BF16 dense projections and hyper-connections per request in packed prefill
-and one-token-per-request decode.
-When packed prefill crosses the 64-token GDN threshold for a short
-request, its chunked recurrence also runs at the original request length.
-QSA and routed experts still consume the packed batch. The extra launches
-increase mixed-prefill latency. The option defaults to off.
+`--tensor-parallel-size 2 --level 0 --enforce-eager`. The option defaults to off.
+
+In packed prefill and one-token-per-request decode, dense projections keep
+their original BLAS row counts. For selected 1–4 row BF16 shapes, including
+single requests, independent rows share weight loads while retaining the
+HCU skinny kernel's FP32 reduction order. Hyper-connections batch independent
+row operations when all requests use the same path. If a packed prefill
+crosses the 64-token GDN threshold for a short request, its recurrence still
+runs at the original request length. QSA and routed experts stay packed.
+
+On HCU Triton 3.7.0 with HIP 7.2.26365 the adapter also reuses compiled
+launchers within one forward. Run `hcu/matrix/test_qwen4_batch.py` on gfx938
+after changing the Triton or AITER build to check projections, residuals
+and GDN states against the original operators. The option addresses batch
+sensitivity and does not guarantee equivalence to an external reference.

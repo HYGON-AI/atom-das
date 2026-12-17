@@ -89,8 +89,12 @@ def _lengths(rows):
     return ()
 
 
-def _linear(original):
+def _linear(original, op=None):
     import torch
+
+    from atom.model_ops.linear import tgemm
+
+    from .qwen4_projection import project
 
     @wraps(original)
     def forward(x, x_scale=None, otype=torch.bfloat16, out=None):
@@ -101,6 +105,8 @@ def _linear(original):
             and out is None
         ):
             sizes = _lengths(x.shape[0])
+            if op is not None and (sizes or x.shape[0] in (1, 2, 3, 4)):
+                return project(x, op.weight, sizes or (len(x),), tgemm)
             if sizes:
                 return torch.cat([original(rows) for rows in x.split(sizes)])
         return original(x, x_scale=x_scale, otype=otype, out=out)
@@ -108,14 +114,41 @@ def _linear(original):
     return forward
 
 
-def _hyper_connection(original):
+def _hyper_connection(original, op=None):
     import torch
+
+    from atom.model_ops.qwen4_exp import hyperconnection as hc
+
+    from .qwen4_projection import project
 
     @wraps(original)
     def mix(hyper_input, pending=None):
         sizes = _lengths(hyper_input.shape[0])
         if not sizes:
             return original(hyper_input, pending)
+
+        if op is not None:
+            if len(hyper_input) <= op.rows_max:
+                return original(hyper_input, pending)
+            if min(sizes) > op.rows_max and hyper_input.shape[1] == 8192:
+                # All requests take the two-GEMM path. The other kernels
+                # operate independently on each row, including the residual.
+                block, prev = pending if pending is not None else (None, None)
+                stream, normed = hc.hc_combine_norm(
+                    hyper_input,
+                    op.hc_norm.weight,
+                    op.hc_norm.variance_epsilon,
+                    op.hc_count,
+                    block,
+                    prev,
+                )
+                down = project(normed, op.fused_w_cat, sizes, hc.tgemm)
+                rank = op.fused_rank
+                gate = hc.scaled_silu(down[:, :rank], op.hc_count)
+                up = project(gate, op.input_mix_weight_up.weight, sizes, hc.tgemm)
+                mixed = hc.hc_gated_mean(normed, up, op.hc_count)
+                raw = down[:, rank:] if op.block_inject_weight is not None else None
+                return mixed, (stream, raw)
 
         # The fused row path and the two-GEMM path also select by row count.
         # Keep the deferred residual and its injection logits with their rows.
@@ -233,16 +266,20 @@ def _patch_model(module):
         original(self, atom_config, *args, **kwargs)
         if not _eligible(atom_config):
             return
+        from . import qwen4_launch
+
+        qwen4_launch.enable(self)
         for op in self.modules():
             if isinstance(op, module.Qwen4ExpHyperConnection):
-                op.mix_fused = _hyper_connection(op.mix_fused)
+                op.mix_fused = _hyper_connection(op.mix_fused, op)
             elif (
                 isinstance(op, LinearBase)
                 and type(op).forward is LinearBase.forward
                 and op.weight.ndim == 2
                 and op.weight.dtype == torch.bfloat16
             ):
-                op.forward = _linear(op.forward)
+                fast = op if op.runs_bf16 and op.bias is None else None
+                op.forward = _linear(op.forward, fast)
 
         logging.getLogger("atom").info(
             "Qwen4: per-request projections enabled for eager BF16 TP2"
