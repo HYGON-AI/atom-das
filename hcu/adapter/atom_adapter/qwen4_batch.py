@@ -89,8 +89,12 @@ def _lengths(rows):
     return ()
 
 
-def _linear(original):
+def _linear(original, op=None):
     import torch
+
+    from atom.model_ops.linear import tgemm
+
+    from .qwen4_projection import project
 
     @wraps(original)
     def forward(x, x_scale=None, otype=torch.bfloat16, out=None):
@@ -101,6 +105,8 @@ def _linear(original):
             and out is None
         ):
             sizes = _lengths(x.shape[0])
+            if op is not None and (sizes or x.shape[0] in (1, 2, 3, 4)):
+                return project(x, op.weight, sizes or (len(x),), tgemm)
             if sizes:
                 return torch.cat([original(rows) for rows in x.split(sizes)])
         return original(x, x_scale=x_scale, otype=otype, out=out)
@@ -108,14 +114,95 @@ def _linear(original):
     return forward
 
 
-def _hyper_connection(original):
+def _hyper_connection(original, op=None):
     import torch
+
+    from atom.model_ops.qwen4_exp import hyperconnection as hc
+
+    from .qwen4_projection import project
+
+    def row_mix(x, pending):
+        # hc_rows uses an independent grid slice per token. Its usual
+        # rows_max dispatch limit applies to each request, not their sum.
+        block, prev = pending if pending is not None else (None, None)
+        stream, mixed, raw = hc.hc_rows(
+            x,
+            op.hc_norm.weight,
+            op.fused_w_cat,
+            op.input_mix_weight_up.weight,
+            op.hc_norm.variance_epsilon,
+            op.hc_count,
+            op.block_inject_weight is not None,
+            op.row_chunks,
+            block,
+            prev,
+        )
+        return mixed, (stream, raw)
+
+    def gemm_mix(x, pending, sizes):
+        block, prev = pending if pending is not None else (None, None)
+        stream, normed = hc.hc_combine_norm(
+            x,
+            op.hc_norm.weight,
+            op.hc_norm.variance_epsilon,
+            op.hc_count,
+            block,
+            prev,
+        )
+        down = project(normed, op.fused_w_cat, sizes, hc.tgemm)
+        rank = op.fused_rank
+        gate = hc.scaled_silu(down[:, :rank], op.hc_count)
+        up = project(gate, op.input_mix_weight_up.weight, sizes, hc.tgemm)
+        mixed = hc.hc_gated_mean(normed, up, op.hc_count)
+        raw = down[:, rank:] if op.block_inject_weight is not None else None
+        return mixed, (stream, raw)
+
+    def mixed_rows(x, pending, sizes):
+        # One small request among BLAS requests. Remove it before the
+        # rowwise work and splice all three outputs back at the same offset.
+        i = next(i for i, size in enumerate(sizes) if size <= op.rows_max)
+        start = sum(sizes[:i])
+        stop = start + sizes[i]
+
+        def split(t):
+            if t is None:
+                return None, None
+            if not start:
+                return t[:stop], t[stop:]
+            if stop == len(x):
+                return t[start:], t[:start]
+            return t[start:stop], torch.cat((t[:start], t[stop:]))
+
+        def join(short, other):
+            if short is None:
+                return None
+            if not start:
+                return torch.cat((short, other))
+            if stop == len(x):
+                return torch.cat((other, short))
+            return torch.cat((other[:start], short, other[start:]))
+
+        a, b = split(x)
+        pa = pb = None
+        if pending is not None:
+            pa, pb = zip(split(pending[0]), split(pending[1]))
+        ya, (ha, ra) = row_mix(a, pa)
+        yb, (hb, rb) = gemm_mix(b, pb, sizes[:i] + sizes[i + 1 :])
+        return join(ya, yb), (x if pending is None else join(ha, hb), join(ra, rb))
 
     @wraps(original)
     def mix(hyper_input, pending=None):
         sizes = _lengths(hyper_input.shape[0])
         if not sizes:
             return original(hyper_input, pending)
+
+        if op is not None and hyper_input.shape[1] == 8192:
+            if max(sizes) <= op.rows_max:
+                return row_mix(hyper_input, pending)
+            if min(sizes) > op.rows_max:
+                return gemm_mix(hyper_input, pending, sizes)
+            if len(sizes) >= 3 and sum(n <= op.rows_max for n in sizes) == 1:
+                return mixed_rows(hyper_input, pending, sizes)
 
         # The fused row path and the two-GEMM path also select by row count.
         # Keep the deferred residual and its injection logits with their rows.
@@ -156,6 +243,8 @@ def _patch_gdn(module):
 
     if get_gfx() != "gfx938":
         return
+    from . import qwen4_gdn
+
     original = module.chunk_gated_delta_rule
 
     @wraps(original)
@@ -163,7 +252,7 @@ def _patch_gdn(module):
         # This adapter handles the native ATOM prefill call in attention_gdn.
         # Short requests cross the fused-WY threshold when a neighbour raises T.
         total = q.shape[1]
-        sizes = _lengths(total) if not args and total >= CHUNK_SIZE else ()
+        sizes = _lengths(total) if not args else ()
         cu = kwargs.get("cu_seqlens")
         if (
             not sizes
@@ -176,6 +265,29 @@ def _patch_gdn(module):
             return original(q, k, v, g, beta, *args, **kwargs)
 
         output = kwargs.get("o")
+        if (
+            qwen4_gdn.chunk.is_amd
+            and q.is_cuda
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and q.shape == k.shape
+            and q.shape[-1] == v.shape[-1] == 128
+            and q.shape[:2] == v.shape[:2]
+            and g.shape == beta.shape == v.shape[:3]
+            and g.dtype == torch.float32
+            and CHUNK_SIZE == 64
+            and not torch.is_grad_enabled()
+            and (
+                output is None
+                or (
+                    output.is_contiguous()
+                    and output.shape == v.shape
+                    and output.dtype == v.dtype
+                )
+            )
+        ):
+            return qwen4_gdn.packed(q, k, v, g, beta, sizes, kwargs)
+        if total < CHUNK_SIZE:
+            return original(q, k, v, g, beta, **kwargs)
         initial = kwargs.get("initial_state")
         snapshots = kwargs.get("state_snapshots")
         chunks = []
@@ -233,16 +345,20 @@ def _patch_model(module):
         original(self, atom_config, *args, **kwargs)
         if not _eligible(atom_config):
             return
+        from . import qwen4_launch
+
+        qwen4_launch.enable(self)
         for op in self.modules():
             if isinstance(op, module.Qwen4ExpHyperConnection):
-                op.mix_fused = _hyper_connection(op.mix_fused)
+                op.mix_fused = _hyper_connection(op.mix_fused, op)
             elif (
                 isinstance(op, LinearBase)
                 and type(op).forward is LinearBase.forward
                 and op.weight.ndim == 2
                 and op.weight.dtype == torch.bfloat16
             ):
-                op.forward = _linear(op.forward)
+                fast = op if op.runs_bf16 and op.bias is None else None
+                op.forward = _linear(op.forward, fast)
 
         logging.getLogger("atom").info(
             "Qwen4: per-request projections enabled for eager BF16 TP2"

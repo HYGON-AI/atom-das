@@ -46,8 +46,7 @@ _RULES = (
         {"use_model_sensitive_rmsnorm": 0},
     ),
     # TP > 1 only. ATOM names the fused communicator-arithmetic FP8 path;
-    # aiter-das spells the same switch `open_fp8_quant` and defaults it off, so
-    # the False ATOM sends is already the behaviour there.
+    # aiter-das spells the same switch `open_fp8_quant`. Forward both values.
     (
         "aiter.dist.parallel_state",
         "GroupCoordinator.all_reduce",
@@ -68,12 +67,23 @@ def _adapt(func, safe: dict):
     if not unsupported:
         return None
 
+    # Older releases expose the same FP8 option under a different name.
+    rename_fp8 = "ca_fp8_quant" in unsupported and _accepts(func, "open_fp8_quant")
+
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         for name, safe_value in unsupported.items():
             if name not in kwargs:
                 continue
             sent = kwargs.pop(name)
+            if rename_fp8 and name == "ca_fp8_quant":
+                if sent is not None:
+                    bound = inspect.signature(func).bind(*args, **kwargs)
+                    if bound.arguments.get("open_fp8_quant") and not sent:
+                        raise ValueError("inconsistent all-reduce FP8 options")
+                    bound.arguments["open_fp8_quant"] = sent
+                    return func(*bound.args, **bound.kwargs)
+                continue
             if sent != safe_value:
                 raise NotImplementedError(
                     f"{func.__name__}: {name}={sent!r} is not available; "

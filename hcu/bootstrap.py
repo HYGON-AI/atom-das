@@ -9,8 +9,8 @@ this from a ``.pth`` file, or import it at the top of the entrypoint.
 
 Design rules:
 
-* additive only -- an attribute aiter already has is never replaced, so a
-  newer aiter-das silently takes over;
+* additive registry -- existing names stay in place. Separate compatibility
+  adapters check signatures before wrapping older interfaces.
 * no ``sys.modules['aiter']`` replacement -- that breaks ``isinstance`` across
   modules and hides the real module from a debugger;
 * observable -- ``aiter.__atom_compat_added__`` lists what was actually injected.
@@ -19,6 +19,7 @@ Design rules:
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import sys
 
 _INJECTED_ATTRS: list[str] = []
@@ -45,6 +46,14 @@ def _install_submodules() -> None:
     for short, target in SUBMODULES.items():
         full = f"aiter.{short}"
         if full in sys.modules or hasattr(aiter, short):
+            continue
+        if (
+            short in (
+                "ops.fused_qk_rmsnorm_group_quant",
+                "ops.triton._triton_kernels.attention.mla",
+            )
+            and importlib.util.find_spec(full) is not None
+        ):
             continue
         mod = importlib.import_module(target)
         sys.modules[full] = mod

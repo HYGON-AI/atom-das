@@ -10,6 +10,9 @@ from adapter.atom_adapter import posthoc
 
 
 def _patch(module):
+    import aiter
+    from aiter.jit.utils.chip_info import get_gfx
+
     from atom.model_ops.qwen4_exp import ple_layer
 
     from .w8a8 import Experts, Linear, Table, validate
@@ -26,6 +29,17 @@ def _patch(module):
         from .qwen4_segments import check_arch, install_layer
 
         check_arch()
+
+    prefill = None
+    if get_gfx() == "gfx938" and os.getenv("ATOM_HCU_QWEN4_AITER_PREFILL", "1") == "1":
+        prefill = vars(aiter).get("qwen4_prefill")
+        if prefill is None:
+            from adapter.aiter_adapter import qwen4_prefill as prefill
+        from atom.model_ops.qwen4_exp.ops import qsa
+
+        from .qwen4_prefill import install_mqa
+
+        install_mqa(qsa, prefill)
 
     def init(self, atom_config, layer_type, prefix="", **kwargs):
         validate(atom_config)
@@ -68,6 +82,14 @@ def _patch(module):
             if prefix.startswith("mtp."):
                 self.self_attn.o_proj = Linear(4096, 2048)
 
+        if prefill is not None:
+            from .qwen4_prefill import install_gdn, install_qsa
+
+            self.mlp.prefill_experts = prefill.moe_w8a8_prefill
+            if layer_type == "linear_attention":
+                install_gdn(self.linear_attn.attn.impl, prefill)
+            else:
+                install_qsa(self.self_attn, prefill)
         if segments:
             install_layer(self, prefix.startswith("mtp."))
 
@@ -91,10 +113,17 @@ def _patch(module):
     features = ["TP1 INT8 projections", "PLE", "stacked experts"]
     if segments:
         features.append("gfx938 FlyDSL segments")
+    if prefill is not None:
+        features.append("prefill for FP8 QSA, GDN and W8A8 MoE")
     if hc4:
         features.append("HC4")
     if os.getenv("ATOM_HCU_QWEN4_MOE4") == "1":
-        features.append("four-kernel MoE")
+        from .w8a8 import _decode
+
+        if _decode is not None and get_gfx() == "gfx938":
+            features.append("shared routing and W8A8 decode")
+        else:
+            features.append("ATOM W8A8 decode")
     return "Qwen4 W8A8: " + ", ".join(features)
 
 

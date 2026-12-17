@@ -10,7 +10,7 @@ Gluon paged-attention decode backend may be selected; on this target it may not.
 
 from __future__ import annotations
 
-__all__ = ["pa_decode_gluon_supports_arch"]
+__all__ = ["get_recommended_splits", "pa_decode_gluon_supports_arch"]
 
 
 def pa_decode_gluon_supports_arch(*args, **kwargs) -> bool:
@@ -21,5 +21,10 @@ def pa_decode_gluon_supports_arch(*args, **kwargs) -> bool:
 def __getattr__(name: str):
     raise AttributeError(
         f"aiter.ops.triton.gluon.pa_decode_gluon: {name!r} is not provided; "
-        "only the capability probe is stubbed."
+        "Gluon PA decode is unavailable on HCU."
     )
+
+
+def get_recommended_splits(*args, **kwargs):
+    """SGLang imports this helper even when Gluon PA is disabled."""
+    raise NotImplementedError("Gluon PA decode is unavailable on HCU")

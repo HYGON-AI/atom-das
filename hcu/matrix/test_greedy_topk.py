@@ -14,7 +14,7 @@ def test_low_ties():
     assert values.tolist() == [[3], [9]]
     values, ids = topk_select(scores, 2, tie="low")
     assert ids.tolist() == [[1, 2], [0, 3]]
-    assert torch.equal(values, scores.gather(-1, ids))
+    assert torch.equal(values, scores.gather(-1, ids.long()))
 
 
 def test_mtp_anchor_ids():

@@ -67,7 +67,7 @@ def _reference(q, k_flat, v_flat, block_table, cu_q, seqused_k, scale, window_le
                 scores = (q[t, h].float() @ kk.T) * scale
                 keep = torch.ones(kv_len, dtype=torch.bool, device=q.device)
                 if window_left >= 0:
-                    keep = torch.arange(kv_len, device=q.device) > (ctx + p - window_left)
+                    keep = torch.arange(kv_len, device=q.device) >= (ctx + p - window_left)
                 scores = scores.masked_fill(~keep, float("-inf"))
                 if sinks is not None:
                     scores = torch.cat([scores, sinks[h].float().reshape(1)])
@@ -130,6 +130,7 @@ def _run_case(shuffled: bool, window_left: int, use_sinks: bool):
 def main():
     for shuffled in (False, True):
         _run_case(shuffled, -1, False)
+        _run_case(shuffled, 0, False)
     _run_case(True, 8, False)
     _run_case(True, -1, True)
     print("all attention adapter cases passed")

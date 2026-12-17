@@ -17,8 +17,9 @@ replay. This deployment is for static weights and text completions.
 
 ## Start the server
 
-Run from the repository root in a DTK 26.10 container with the HCU startup
-hook installed as described in the [adapter guide](../../README.md). Set
+Run from the repository root in a DTK 26.10 container. With W8A8 enabled,
+`serve.sh` adds a private startup hook for the server and spawned workers.
+A shared Python environment needs no system-wide hook. Set
 `MODEL` to the mounted checkpoint, `VIEW` to a new directory, and `CARD`
 to the physical card. Both paths should be absolute. This uses the bundled
 fast tokenizer with the original config, index and weight files.
@@ -71,6 +72,32 @@ These are separate stages. The gfx950 Qwen Mono deployment checks still
 apply. Check `Qwen4 INT8 PLE`, `Qwen4 W8A8` and (when enabled)
 `FlyDSL QSA reduce` in the server log. The MTP model shares the target
 embedding and LM head. Missing packed projection or PLE slices are errors.
+
+## Local AITER adapter
+
+The tested standalone setup uses unmodified aiter-das `f946acd` Python
+sources with the container's compiled extensions. The [SGLang setup](sglang-qwen4.md)
+uses the image package directly. Both keep ATOM's additions under `hcu/`.
+Avoid installing a global `.pth` hook on a shared host. The launchers use
+their own `sitecustomize` for these processes and therefore take precedence
+over any other `sitecustomize` in the image.
+
+On gfx938, `ATOM_HCU_QWEN4_W8A8=1` selects native Qwen4 operators if present.
+Otherwise ATOM loads its own MQA logits, FP8 QSA, GDN and INT8 expert kernels.
+Set `ATOM_HCU_QWEN4_AITER_PREFILL=0` to disable the prefill path. Decode still
+uses the separate MOE4 and FlyDSL options below. Existing shape and layout
+checks select the original implementations for unsupported inputs.
+
+The GEMM adapter binds only the ATOM linear, embedding head and Qwen4
+hyperconnection modules. It provides `out=` and handles stale kernel names.
+The [197-row table](../../adapter/aiter_adapter/tuned_gemm_bf16_gfx938.csv)
+requires W8A8, gfx938, HIP 7.2.26365, exact contiguous BF16 shapes, no bias
+or scales, and the default tuning file. hipBLASLt kernel names and the
+loaded rocBLAS build are checked separately. A mismatch falls through to
+the installed dispatcher for that entry. The direct rocBLAS route requires
+eager inference outside capture. Use `AITER_GFX938_EAGER_PREFILL=0` to
+disable that route or `AITER_GFX938_BF16_GEMM=0` to disable the entire
+local table before starting the process.
 
 ## gfx938 single-request segments
 
