@@ -6,7 +6,7 @@ root with AITER as shipped on Hygon HCU (DTK/HIP). See the
 
 The [HCU development skill (中文)](../skills/hcu-atom-dev/SKILL.md) covers
 [process startup](../skills/hcu-atom-dev/references/startup.md),
-[Qwen4 dispatch](../skills/hcu-atom-dev/references/qwen4.md) and
+[model adaptation](../skills/hcu-atom-dev/references/model-adaptation.md) and
 [regression tests](../skills/hcu-atom-dev/references/validation.md).
 
 ## How it works
@@ -51,11 +51,13 @@ For SGLang with both HCU and ATOM plugins on gfx938, use the dedicated
 
 ## Quick start
 
-For standalone BF16 on two allocated devices, use a DTK environment with
-Python 3.10+ and matching AITER extensions. Run from the repository root
-without a global ATOM hook. Set `MODEL` to the mounted checkpoint. The
-explicit startup directory below is needed because `serve.sh` only adds
-it automatically for W8A8.
+For standalone language models that support eager execution, start in a
+DTK environment with Python 3.10+ and matching AITER extensions. Run from
+the repository root without a global ATOM hook. Set `MODEL` to the mounted
+checkpoint, `TP` to the required tensor parallel size, and `PORT` to an
+available port. Select the assigned devices before starting. Use the
+[model guide](../skills/hcu-atom-dev/references/model-adaptation.md) to
+identify the actual model module and any required options.
 
 ```bash
 (
@@ -64,8 +66,8 @@ it automatically for W8A8.
   ATOM_COMPAT_STRICT=1 python hcu/scripts/upstream.py
   export PYTHONPATH="$ATOM_ROOT/hcu/scripts/standalone:$ATOM_ROOT/hcu:$ATOM_ROOT:$ATOM_ROOT/skills/hcu-atom-dev/scripts${PYTHONPATH:+:$PYTHONPATH}"
   python -m atom_hcu_probe standalone
-  python -m scripts.import_probe --root "$ATOM_ROOT" --only model_ops.moe
-  bash hcu/scripts/serve.sh --model "${MODEL:?}" --tensor-parallel-size 2 --level 0 --enforce-eager
+  bash hcu/scripts/serve.sh --model "${MODEL:?}" --tensor-parallel-size "${TP:?}" \
+    --level 0 --enforce-eager --host 127.0.0.1 --port "${PORT:?}" --server-port "$PORT"
 )
 ```
 

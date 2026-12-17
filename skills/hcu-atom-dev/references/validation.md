@@ -7,12 +7,25 @@
 ```bash
 git diff --check
 ATOM_COMPAT_STRICT=1 python hcu/scripts/upstream.py
-python skills/hcu-atom-dev/scripts/test_atom_hcu_probe.py -v
+python -m unittest discover -s skills/hcu-atom-dev/scripts -v
 ```
 
-最后一项用标准库创建临时 venv，运行真实的启动入口、临时 .pth 和替身 bootstrap，覆盖父子进程、来源失配和钩子混用。它不加载真实 AITER。实际环境另做[来源检查](startup.md)。对 pin 没有读取到 SHA 的情形单列。
+最后一项检查离线模型识别，并用标准库创建临时 venv，运行真实的启动入口、临时 .pth 和替身 bootstrap，覆盖父子进程、来源失配和钩子混用。它不加载真实 AITER。实际环境另做[来源检查](startup.md)。对 pin 没有读取到 SHA 的情形单列。
 
-## 在设备上选测
+## 为新模型建立验收用例
+
+按目标选择适用项。先固定有明确判据的输入和参考，再选能覆盖同一行为的现有测试。当前仓没有覆盖时在 `hcu/matrix/` 新增有判别力的用例，避免让无关模型的测试结果代替本次验收。
+
+| 验收范围 | 最小输入和判据 |
+|---|---|
+| 构造与加载 | 核对真实模型类、必需分片、加载后参数和第一个读取算子。错误格式或缺片应明确失败 |
+| 基础数值 | 对比同权重的可信实现或独立算子参考。生成任务检查首步和携带缓存的下一步，再比较完整短答。非生成任务比较实际输出张量与任务指标 |
+| 状态与批量 | 单条、换序合批、跨页或跨块、复用后换输入，按请求对齐结果。覆盖本模型的分派阈值与最后一块 |
+| 模态与预处理 | 以同文本不同媒体或同媒体不同位置区分预处理与融合，检查实际特征和响应。只测文本时明确限定结论 |
+| 并行与优化 | 对目标拓扑实跑，检查各 rank 的分片和通信。按需补变输入图回放、投机接受与拒绝、后端命中和回退 |
+| 共享组件 | 在另一个使用同一组件的模型或真实调用路径上验证旁路，检查未启用时仍保持原行为 |
+
+## 现有测试索引
 
 表中名称相对 [hcu/matrix/](../../../hcu/matrix/)，省略 `test_` 与 `.py`。默认用 `python -m pytest -q -rs`，标为脚本的三项按后文直接运行。测试实现限定的架构、依赖与覆盖范围以当前文件为准。
 
@@ -24,11 +37,11 @@ python skills/hcu-atom-dev/scripts/test_atom_hcu_probe.py -v
 | QK、attention 与分页 KV | 脚本 `qk_rmsnorm_adapter`、`attention_adapter`，另跑 `aiter_paged_kv`、`aiter_qsa` | Q/K 写回、量化拒绝、同源派生两种布局、窗口边界、动态选择与归并 |
 | TP2 BF16 混批 | `qwen4_batch` | 投影、延迟残差、重复调用、分段 GDN 与 checkpoint。脚本级输入不能证明真实合批 |
 | W8A8、PLE、FP4、MLA 写入 | `qwen4_w8a8`、`aiter_quantized` | 权重和 scale 同步交换、专家互不覆盖、主机表、INT8 解码、普通 MLA 写入。完整 MLA 另验 |
-| MQA、GDN、prefill | `aiter_index_gdn`、`aiter_prefill` | 选择阈值、reset、状态和写入前拒绝。3 行专家尾块另需实际 Experts 分派对照 |
+| MQA、GDN、prefill | `aiter_index_gdn`、`aiter_prefill` | 选择阈值、reset、状态和写入前拒绝。专家尾块另需实际分派对照 |
 | gfx938 FlyDSL | `qwen4_segments`、`qwen4_w8a8` | router、索引尾部、分页更新、变输入回放，确认 FlyDSL 未被跳过 |
 | SGLang 组合 | `sglang_qwen4`、`qwen4_w8a8` | 按[双插件测试命令](../../../hcu/docs/runbooks/sglang-qwen4.md)另起环境，查权重、注册顺序、commit 和卷积窗口 |
 
-独立 ATOM 示例。使用[启动检查](startup.md)的 REPO、ATOM_ROOT、HCU、PROBE，先按本次配置设置卡、模型开关和 JIT 目录。通用测试和 W8A8 专项分别启动。特别是 `test_aiter_qsa.py` 需要自动 split 选择，不能沿用强制 FlyDSL QSA 的环境。替换为表中命中的文件。
+独立 ATOM 示例。使用[启动检查](startup.md)的 REPO、ATOM_ROOT、HCU、PROBE，先按本次配置设置卡、模型开关和 JIT 目录。通用测试与模型专项测试分别启动。下例为采样与选择算子，按目标能力替换测试文件。
 
 ```bash
 (
@@ -51,6 +64,8 @@ python skills/hcu-atom-dev/scripts/test_atom_hcu_probe.py -v
   python -m matrix.test_topk_softmax_adapter
 )
 ```
+
+表中以具体模型或架构命名的用例可参考其断言方式，只有实际配置和调用路径匹配时才计入本次覆盖。
 
 ## 回到实际服务
 
