@@ -3,6 +3,7 @@
 
 """Check Qwen4 request geometry and deferred residuals for both packed orders."""
 
+from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -56,21 +57,38 @@ def test_packed_prefill():
             assert torch.equal(linear(x), project(x))
 
 
+@torch.inference_mode()
 def test_gdn_chunk_checkpoints():
-    from aiter.jit.utils.chip_info import get_gfx
+    from adapter.atom_adapter import qwen4_launch
 
+    _require_gfx938()
+    # The two WY paths must write their original global state slots even
+    # when several chunks from both groups alternate in the same batch.
+    def run():
+        for lengths in (
+            (15, 80),
+            (1, 4, 15),
+            (48, 16),
+            (15, 80, 4, 1),
+            (1, 64, 63, 65),
+            (80, 2, 256, 1),
+            (1, 128, 3, 512),
+        ):
+            _check_gdn(lengths)
+
+    model = SimpleNamespace(forward=run)
+    qwen4_launch.enable(model)
+    model.forward()
+
+
+def _check_gdn(lengths):
     from atom.model_ops.fla_ops.chunk import (
         chunk_gated_delta_rule,
         pop_last_intermediate_states,
     )
 
-    if get_gfx() != "gfx938":
-        import pytest
-
-        pytest.skip("The Qwen4 GDN prefill adapter targets gfx938")
     native = SimpleNamespace(chunk_gated_delta_rule=chunk_gated_delta_rule)
     _patch_gdn(native)
-    lengths = (15, 80)
     total = sum(lengths)
     generator = torch.Generator(device="cuda").manual_seed(64)
 
@@ -80,12 +98,16 @@ def test_gdn_chunk_checkpoints():
     q, k, v = [rand(1, total, 2, 128).bfloat16() for _ in range(3)]
     g = -rand(1, total, 2).abs()
     beta = rand(1, total, 2).sigmoid().bfloat16()
-    h0 = rand(2, 2, 128, 128)
-    cu = torch.tensor([0, 15, total], dtype=torch.int32, device="cuda")
-    # Source chunks map to caller-selected destinations in a shared pool.
-    destinations = torch.tensor([1, -1, 0], dtype=torch.int32, device="cuda")
-    pooled = torch.zeros_like(h0)
-    expected_pool = torch.zeros_like(h0)
+    h0 = rand(len(lengths), 2, 128, 128)
+    starts = [0, *accumulate(lengths)]
+    cu = torch.tensor(starts, dtype=torch.int32, device="cuda")
+    chunks = [0, *accumulate((n + 63) // 64 for n in lengths)]
+    destinations = torch.arange(
+        chunks[-1] - 1, -1, -1, dtype=torch.int32, device="cuda"
+    )
+    destinations[1] = -1
+    pooled = h0.new_zeros((chunks[-1], *h0.shape[1:]))
+    expected_pool = torch.zeros_like(pooled)
     saved = []
     final = []
     expected = []
@@ -94,10 +116,9 @@ def test_gdn_chunk_checkpoints():
         "keep_intermediate_states": True,
         "use_qk_l2norm_in_kernel": True,
     }
-    for i, rows, chunk_ids in (
-        (0, slice(0, 15), slice(0, 1)),
-        (1, slice(15, total), slice(1, 3)),
-    ):
+    for i in range(len(lengths)):
+        rows = slice(starts[i], starts[i + 1])
+        chunk_ids = slice(chunks[i], chunks[i + 1])
         out, state = chunk_gated_delta_rule(
             q[:, rows],
             k[:, rows],
@@ -189,7 +210,11 @@ def test_hyper_connection_launches():
     packed = _hyper_connection(op.mix_fused, op)
 
     def run():
-        for sizes in ((4, 15), (15, 4), (1, 1), (3, 5, 6), (1, 15, 4, 5)):
+        for sizes in (
+            (4, 15), (15, 4), (1, 1), (1, 1, 1), (1, 1, 1, 1),
+            (2, 1, 2), (3, 5, 6), (1, 15, 4, 5), (15, 2, 4),
+            (4, 15, 1), (80, 1, 4, 15), (1, 4, 2, 15),
+        ):
             with patch("adapter.atom_adapter.qwen4_batch._lengths", return_value=sizes):
                 for inject in (True, False):
                     op.block_inject_weight = True if inject else None

@@ -77,13 +77,20 @@ projection geometry, launch with `ATOM_HCU_QWEN4_REQUEST_SHAPES=1`,
 In packed prefill and one-token-per-request decode, dense projections keep
 their original BLAS row counts. For selected 1–4 row BF16 shapes, including
 single requests, independent rows share weight loads while retaining the
-HCU skinny kernel's FP32 reduction order. Hyper-connections batch independent
-row operations when all requests use the same path. If a packed prefill
-crosses the 64-token GDN threshold for a short request, its recurrence still
-runs at the original request length. QSA and routed experts stay packed.
+HCU skinny kernel's FP32 reduction order. Hyper-connections share row kernels
+across small requests. With a single small request among two or more
+larger ones, the larger requests share normalization and gating while
+each GEMM retains its original row count. Packed GDN selects the WY
+algorithm per request at the 64-token boundary, then updates states and
+computes outputs in the original batch order. QSA and routed experts
+stay packed.
 
 On HCU Triton 3.7.0 with HIP 7.2.26365 the adapter also reuses compiled
-launchers within one forward. Run `hcu/matrix/test_qwen4_batch.py` on gfx938
+launchers within one forward. This includes the fused MoE, activation
+and sum kernels on BoltOps `0.1.0+dtk2610.2612060740.g4ef612`. Other
+BoltOps versions keep their native launchers.
+
+Run `hcu/matrix/test_qwen4_batch.py` on gfx938
 after changing the Triton or AITER build to check projections, residuals
 and GDN states against the original operators. The option addresses batch
 sensitivity and does not guarantee equivalence to an external reference.

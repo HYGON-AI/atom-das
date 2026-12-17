@@ -3,9 +3,10 @@
 
 """Reuse ATOM's Triton launches across layers of one eager Qwen4 forward."""
 
+import sys
 from contextvars import ContextVar
 from functools import wraps
-from importlib import import_module
+from importlib import import_module, metadata
 
 import torch
 import triton
@@ -70,12 +71,41 @@ class _Launch:
         return launch
 
 
+def _enable_moe_launches():
+    # Only the tested BF16 BoltOps call sites use the HCU runner ABI here.
+    # Keep the installed package and its algorithms unchanged.
+    from . import posthoc
+
+    try:
+        if metadata.version("boltops") != "0.1.0+dtk2610.2612060740.g4ef612":
+            return
+    except metadata.PackageNotFoundError:
+        return
+
+    for path, name in (
+        ("moe_op", "fused_moe_kernel"),
+        ("moe_activation", "activation_and_mul_kernel"),
+        ("fused_moe", "moe_sum_kernel"),
+    ):
+        target = "boltops.fused_moe.triton." + path
+
+        def bind(module, name=name):
+            kernel = getattr(module, name, None)
+            if kernel is not None and not isinstance(kernel, _Launch):
+                setattr(module, name, _Launch(kernel))
+
+        if target in sys.modules:
+            bind(sys.modules[target])
+        else:
+            posthoc.install(target, bind)
+
+
 def enable(model):
     # The HCU 3.7 launcher takes the complete JIT signature including
     # constexpr arguments. Other versions keep their native dispatch.
     if triton.__version__ != "3.7.0" or torch.version.hip != "7.2.26365":
         return
-    # Only wrap the named Python call sites in ATOM and its HCU adapters.
+    _enable_moe_launches()
     # Outside this model's forward the original JIT launcher is used.
     for path, kernels in (
         (
@@ -105,6 +135,15 @@ def enable(model):
         ("fla_ops.chunk_scaled_dot_kkt", ("chunk_scaled_dot_kkt_fwd_kernel",)),
         ("fla_ops.solve_tril", ("merge_16x16_to_64x64_inverse_kernel",)),
         ("fla_ops.wy_fast", ("recompute_w_u_fwd_kernel",)),
+        (
+            "adapter.atom_adapter.qwen4_gdn",
+            (
+                "merge_16x16_to_64x64_inverse_kernel",
+                "_fused_cumsum_kkt_kernel",
+                "_fused_merge_recompute_kernel",
+            ),
+        ),
+        ("fla_ops.chunk", ("solve_tril_16x16_kernel",)),
         ("fla_ops.chunk_delta_h", ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64",)),
         ("fla_ops.chunk_o", ("chunk_fwd_kernel_o",)),
         ("adapter.atom_adapter.qwen4_projection", ("_skinny",)),
