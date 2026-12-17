@@ -1,5 +1,13 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Portions adapted from aiter-das at 342b104:
+#   aiter/ops/topk.py
+#   aiter/ops/moe_op.py
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024, Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
+
 """ATOM selection contracts absent from stock aiter-das."""
 
 import torch
