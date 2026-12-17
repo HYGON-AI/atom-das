@@ -1,29 +1,32 @@
 ---
 name: hcu-atom-dev
-description: 在 atom-das 开发或评审 HCU 适配时使用。覆盖 ATOM 与 aiter-das 的符号和签名兼容、算子实现、spawn 导入钩子、权重布局，以及 HCU 上的混批精度、Graph 和 MTP 回归定位。
+description: 在 atom-das 上开发、评审、升级或排查 HCU 适配。用于 ATOM 启动与 spawn、AITER 接口和算子、Qwen4 BF16 TP2 混批、INT8 PLE/W8A8、MTP 与 Graph、FlyDSL、SGLang 双插件组合及性能回归。纯 SGLang 插件或共享 AITER 工程的独立开发按对应仓库规约处理。
 ---
 
-# ATOM on HCU 开发指南
+# ATOM 在 HCU 上的开发与排障
 
-先写出一个能区分修复前后的例子。比如“两个请求各自 greedy 正确，合批后第二行拿到第一行的 ID”。固定输入、预期、实际结果和触发条件，再沿 ATOM 调用点追到最终读取张量的实现。记录形状、stride、dtype、设备、原地写入和返回值，涉及并行时标明每个 rank 持有的部分。
+从实际请求出发。先辨认**哪个进程运行哪份代码、谁写数据、谁最终读取、什么输入能复现**。用户只问原理时，按源码回答。需要改动时，先保存能区分修复前后的反例和一个应继续走原路径的对照。
 
-## 选择改动位置
+## 按任务进入
 
-仓库根目录的 ATOM 源码来自 [UPSTREAM](../../UPSTREAM)。HCU 差异集中在 [hcu/](../../hcu/README.md)，保持上游源码零改动。确实无法外置时按 [patches 约定](../../hcu/patches/README.md)说明原因。以下路径相对 `hcu/`。
+从本文件的真实路径向上两级找到仓库根目录，注意 `.agents/skills` 是软链接入口。命令默认从根目录执行。先读命中的一行，再按结果选测。
 
-| 观察到的缺口 | 入口 | 需要证明的行为 |
+| 用户目标或症状 | 先看 | 应得到的证据 |
 |---|---|---|
-| ATOM 导入的 aiter 名称缺失 | `compat/aiter/atom_compat/__init__.py` 的 `REGISTRY`、`SUBMODULES`、`MODULE_ATTRS` 分别处理顶层属性、子模块、模块内属性 | 复现调用方的实际 import 写法。已有原生符号时保留其对象身份 |
-| 名称存在，关键字不兼容 | `compat/aiter/atom_compat/signature_compat.py` | 用签名探测。只消去语义等价的值，如旧 RMSNorm 的 `use_model_sensitive_rmsnorm=0`。非等价值明确拒绝，原生支持时直通 |
-| 需要实际数值实现 | 在 `adapter/aiter_adapter/` 实现，由 compat 选择入口 | 独立参考验证结果和写回。没有等价实现时抛出带算子名的 `NotImplementedError`，避免返回占位张量 |
-| ATOM 自身的加载或执行逻辑需要调整 | `adapter/atom_adapter/` 的 `posthoc.install(target, hook)`，从 `bootstrap.install()` 注册 | 限定架构、能力和具体调用路径。未命中时保留原路径，覆盖重复安装和旁路用例 |
+| 接入环境、换镜像、子进程缺符号、怀疑跑错包 | [启动与来源](references/startup.md) | 解释器、上游 pin、父子进程模块来源和实际启动链 |
+| 加算子、兼容旧签名、移动 Hook、评审回退 | [开发与实现归属](references/development.md) | 调用点、读写约定、命中与旁路、失败时状态 |
+| Qwen4 权重、PLE、投机、QSA、GDN、混批、双插件 | [Qwen4 路径与开关](references/qwen4.md) | 精确到模型、卡型、行数和执行阶段的分派 |
+| 乱码、串行对合批错、Graph 漂移、卡死、评测掉分 | [首次分歧定位](references/triage.md) | 同输入下第一个出错的读取或写回，以及复现方法 |
+| TTFT、TPOT、吞吐、调优表、FlyDSL 融合 | [性能归因](references/performance.md) | 实际算子、同条件对照、数值与端到端代价 |
+| 追 ATOM、换 AITER、判断旧补丁能否删除 | [升级和迁移](references/upgrade.md) | 固定来源、逐项接管决定、变化对应的测试 |
+| 选测试、验收改动、整理复现记录 | [回归矩阵](references/validation.md) | 真实执行数、跳过原因、原配置结果和未测范围 |
 
-升级 aiter-das 后重跑原生路径与缺能力路径。区分补名和有条件包装，检查过时的包装能否撤掉。不要用版本号替代实际能力检查，也不要整体替换 `sys.modules["aiter"]`。
+## 开发时守住的边界
 
-## 确认改动抵达消费者
+1. 先查 `git status --short --branch`、`git rev-parse HEAD` 和 [UPSTREAM](../../UPSTREAM)。区分 atom-das 提交、导入的 ATOM、部署时实际解析的代码。保留已有改动。历史适配分支和工作目录中的报告只用来找反例。
+2. HCU 运行时差异集中在 [hcu/](../../hcu/README.md)。优先复用实际可用的原生能力。补接口、实现数学、调整 ATOM 消费者分别选位。不要把移植分支、工作目录临时 Hook 或改过的共享安装包变成隐式依赖。
+3. 从 [bootstrap](../../hcu/bootstrap.py) 追到首次导入、实际绑定和调用。注册、应用、命中、结果正确分别举证。特别检查旧别名、spawn、主干与草稿、每个 TP rank。进程启动时读的开关要在新进程比较。
+4. 改动前明确输入、输出、布局、别名、状态和通信归属。先判断能否接管，再写缓存或发起通信。缺少等价实现时明确拒绝，避免错误被静默回退掩盖。
+5. 数学改动先用独立参考验证，集成问题保留真实消费者的回归。影响 decode 时验证变输入回放，影响多卡时验证实际多 rank。最后恢复用户原配方，分开报告组件、服务、精度和性能。
 
-1. 从 [bootstrap.py](../../hcu/bootstrap.py) 检查注册顺序。ATOM 在模块顶层绑定 aiter 别名，事后替换模块属性可能漏掉已绑定的调用者。EngineCore 经 spawn 启动，父进程手工安装无法证明子进程已加载。
-2. 区分三个时点。启动摘要 `aiter.__atom_compat_added__` 中的 `armed` 表示已注册。目标模块执行后检查 `posthoc.applied` 或对应的 `[hcu]` 日志。最后用真实输入确认消费者走到了目标分支。已导入的模块不会因注册新钩子而重新执行。
-3. 按[环境与回归检查](references/validation.md)运行相关反例、旁路和原始请求。遇到乱码、串行正常但混批错误、图回放异常或性能退化时，按[故障定位](references/triage.md)缩小范围。
-
-交付时写清触发条件、受影响和保留的路径、修复前后对照、可复现命令及未覆盖项。历史报告可用于设计反例，验收结论以当前版本的实测为准。
+交付时给出改动与保留路径、触发条件、复现命令、结果和证据位置。把可复用反例放入 [hcu/matrix](../../hcu/matrix/)，配方变动同步对应运行手册。不要提交个人路径、模型或整段运行日志。

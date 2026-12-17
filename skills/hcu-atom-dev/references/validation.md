@@ -1,65 +1,73 @@
-# 环境与回归检查
+# 回归矩阵与交付记录
 
-## 排除跑错代码的情况
+按影响范围选测，保留修复前的反例、修复后正例和未命中时的对照。以下命令在仓库根执行。设备用例需目标 DTK/HCU 环境与已分配的空闲卡。记录实际运行数、skip 原因和首条失败。分母为零、只导入或只收集都不能用于判断数值正确。
 
-在目标 HCU 容器、ATOM 使用的 Python 3.10+ 环境中，从仓库根目录执行。以下以仓内 ATOM 为例。验证外部树时把 `ATOM_ROOT` 指向外部 checkout，核对实际导入路径，留意当前目录中同名包的优先级。
+## 无设备可做的检查
 
 ```bash
-git status --short --branch
-git rev-parse HEAD
-export ATOM_ROOT="$PWD"
-export PYTHONPATH="$PWD/hcu:$ATOM_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-python -V
+git diff --check
 ATOM_COMPAT_STRICT=1 python hcu/scripts/upstream.py
+python skills/hcu-atom-dev/scripts/test_atom_hcu_probe.py -v
 ```
 
-仓内比较 `UPSTREAM` 标记与脚本的 pin，外部树比较 Git commit。看到 `pin unverified` 时仍需核对来源。启动脚本允许检查失败后继续运行，服务起来不能证明基线匹配。
+最后一项用标准库创建临时 venv，运行真实的启动入口、临时 .pth 和替身 bootstrap，覆盖父子进程、来源失配和钩子混用。它不加载真实 AITER。实际环境另做[来源检查](startup.md)。对 pin 没有读取到 SHA 的情形单列。
 
-首次配置专用环境时运行 `hcu/scripts/install_hook.sh`。它会写入当前 Python 的 site-packages，影响该环境之后启动的每个解释器。已有环境先检查下方路径，避免覆盖其他 checkout 的钩子。切换后重启相关进程。仅在撤销自己安装的钩子时运行 `hcu/scripts/install_hook.sh --remove`。
+## 在设备上选测
 
-```bash
-python - <<'PY'
-import sys
-from importlib.util import find_spec
-print(sys.executable)
-print("startup hook", getattr(sys.modules.get("atom_hcu_boot"), "HCU", None))
-for name in ("atom", "aiter", "bootstrap"):
-    print(name, find_spec(name).origin)
-import aiter
-print(aiter.__atom_compat_added__)
-PY
-python hcu/scripts/import_probe.py --root "$ATOM_ROOT" --only model_ops.moe
-```
+表中名称相对 [hcu/matrix/](../../../hcu/matrix/)，省略 `test_` 与 `.py`。默认用 `python -m pytest -q -rs`，标为脚本的三项按后文直接运行。测试实现限定的架构、依赖与覆盖范围以当前文件为准。
 
-核对 hook 指向本仓 `hcu/`，检查探测分母大于零。变更公共导入链时去掉 `--only` 并比较失败模块列表。`--baseline` 只改变输出格式。要取得无钩子对照，使用未安装钩子的隔离环境。探测进程会主动导入模块，验证真实启动顺序时另起进程。
-
-## 按改动选测
-
-下表中的脚本从仓库根目录用 `python hcu/matrix/<文件名>` 直接执行，沿用上面的环境。部分脚本只在主入口运行，单看 pytest 收集结果会漏测。
-
-| 改动 | 现有脚本 | 评审时检查 |
+| 改动 | 测试名 | 需要检查 |
 |---|---|---|
-| BF16 专家权重 | `test_bf16_moe_layout.py` | 真实 post-load 和 fused_moe 串联，对比独立参考 |
-| greedy 采样 | `test_greedy_topk.py` | 每行独立索引、并列最小 ID、k=1 和 k=2 |
-| MoE 路由 | `test_topk_softmax_adapter.py` | 分开核对专家 ID 和权重，避免与词表采样混淆 |
-| 分页注意力 | `test_attention_adapter.py` | 从同一份数据派生两种缓存布局，避免读写两端共享错误偏移 |
-| QK 归一化 | `test_qk_rmsnorm_adapter.py` | 对照 Q、K 两路结果，补测改动涉及的视图和写回 |
+| 共享 AITER 兼容与 GEMM 绑定 | `local_aiter`、`gfx938_gemm` | 原生单例、PCP 查询、FP8 通信参数、失配、out 视图和 capture。模拟通信另补真实 TP |
+| BF16 MoE、共享专家 | `bf16_moe_layout`、`aiter_routing`、`aiter_selection`、脚本 `topk_softmax_adapter` | post-load 加实际读取、补零、共享专家、索引和权重、旧五参路径 |
+| 采样与 MTP | `greedy_topk`、`aiter_selection` | 局部实现和实际 aiter 导出、并列最小 ID、int32 anchor、原缓冲与换输入 replay |
+| QK、attention 与分页 KV | 脚本 `qk_rmsnorm_adapter`、`attention_adapter`，另跑 `aiter_paged_kv`、`aiter_qsa` | Q/K 写回、量化拒绝、同源派生两种布局、窗口边界、动态选择与归并 |
+| TP2 BF16 混批 | `qwen4_batch` | 投影、延迟残差、重复调用、分段 GDN 与 checkpoint。脚本级输入不能证明真实合批 |
+| W8A8、PLE、FP4、MLA 写入 | `qwen4_w8a8`、`aiter_quantized` | 权重和 scale 同步交换、专家互不覆盖、主机表、INT8 解码、普通 MLA 写入。完整 MLA 另验 |
+| MQA、GDN、prefill | `aiter_index_gdn`、`aiter_prefill` | 选择阈值、reset、状态和写入前拒绝。3 行专家尾块另需实际 Experts 分派对照 |
+| gfx938 FlyDSL | `qwen4_segments`、`qwen4_w8a8` | router、索引尾部、分页更新、变输入回放，确认 FlyDSL 未被跳过 |
+| SGLang 组合 | `sglang_qwen4`、`qwen4_w8a8` | 按[双插件测试命令](../../../hcu/docs/runbooks/sglang-qwen4.md)另起环境，查权重、注册顺序、commit 和卷积窗口 |
 
-新增路径在 `hcu/matrix/` 补最小回归。让旧行为在同一输入下暴露错误，再检查修复和门控外的原行为。数值容差写明参考精度和依据。涉及 TP 通信时保留实际多 rank 测试。
-
-## 服务对照
-
-两端已在本机提供同一模型、分词器和匹配的服务名时，设置实际模型路径及端口后执行。
+独立 ATOM 示例。使用[启动检查](startup.md)的 REPO、ATOM_ROOT、HCU、PROBE，先按本次配置设置卡、模型开关和 JIT 目录。通用测试和 W8A8 专项分别启动。特别是 `test_aiter_qsa.py` 需要自动 split 选择，不能沿用强制 FlyDSL QSA 的环境。替换为表中命中的文件。
 
 ```bash
-ALIGN_MODEL="${MODEL_PATH:?set MODEL_PATH}" ATOM_PORT=8000 SGLANG_PORT=8030 \
+(
+  set -e
+  export PYTHONPATH="$HCU/scripts/standalone:$HCU:$ATOM_ROOT:$PROBE${PYTHONPATH:+:$PYTHONPATH}"
+  python -m atom_hcu_probe standalone
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q -rs \
+    hcu/matrix/test_greedy_topk.py hcu/matrix/test_aiter_selection.py
+)
+```
+
+以下三个文件仅有 main 入口，pytest 收集会漏掉。用 `-m` 执行以触发私有 startup。若另一包占用了 matrix 名称，先查实际模块路径。
+
+```bash
+(
+  set -e
+  export PYTHONPATH="$HCU/scripts/standalone:$HCU:$ATOM_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+  python -m matrix.test_attention_adapter
+  python -m matrix.test_qk_rmsnorm_adapter
+  python -m matrix.test_topk_softmax_adapter
+)
+```
+
+## 回到实际服务
+
+- 使用原模型和用户配方。核对端口归属、服务名、真实模型类与完整响应。短确定性题对完整答案和结束原因判分。检索题改变目标位置，覆盖跨分块、超选择预算和重复请求。量化验收绑定实际权重、scale、输入量化及所用参考。
+- 需要比较独立 ATOM 与 SGLang 文本时，两服务在本机、ATOM 服务名与分词器路径相同，并且 SGLang 支持 `/generate` 时可用下例。脚本按 prompt 加续写重分词推导 ATOM ID，边界可能合词。严格逐 token 对照另取真实输出 ID。
+- 依[首次分歧定位](triage.md)区分固定前缀、自由生成、混批稳定性和任务评分。图需实际回放记录，投机需 draft、verify 与提交。TP 需要各 rank 的证据。性能按[热测口径](performance.md)单列。
+
+```bash
+ALIGN_MODEL="${MODEL_PATH:?}" ATOM_PORT="${ATOM_PORT:?}" SGLANG_PORT="${SGLANG_PORT:?}" \
   python hcu/matrix/test_atom_vs_sglang.py
 ```
 
-该脚本优先比较文本。它从 prompt 加生成文本重新分词推导 ATOM ID，边界合词会影响结果。报告逐 token 对齐率时另取服务真实 ID，标清数据来源。
+## 记录模板
 
-建议随结果保存以下信息，便于复验。
-
-- 版本与环境，包括 atom-das SHA 和 dirty、ATOM pin 或外部 SHA、aiter-das 实际路径与版本、镜像、DTK、架构、物理卡和可见卡映射。跨框架时补齐对照端版本。
-- 请求与执行，包括模型修订、输入 ID、采样、并发、TP、权重和 KV dtype、eager 或 Graph、MTP 配置及实际命中证据。
-- 结果与边界，包括命令、通过数与总数、首个分歧、日志位置、未测项。原始日志和模型留在工作目录，提交可复现的最小用例。
+| 项目 | 保留内容 |
+|---|---|
+| 来源 | 仓库 SHA 与工作区差异，ATOM pin 或外部 SHA，解释器、镜像、AITER 源码与扩展、DTK、架构和卡映射，组合依赖 |
+| 复现 | 命令与有效环境、模型修订、tokenizer、请求 ID 与输入、并发与长度、TP、KV、MTP、Graph、预热和实际命中 |
+| 判据 | 参考实现、阈值依据、原版与候选、旁路、首个分歧、完整响应或张量误差、样本量 |
+| 结论 | 按启动、算子、图、服务、精度、性能列通过、失败、跳过或未测及原因。附日志位置、清理范围和剩余风险 |
