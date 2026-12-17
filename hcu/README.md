@@ -4,6 +4,11 @@ This adaptation layer runs the ATOM tree at the repository
 root with AITER as shipped on Hygon HCU (DTK/HIP). See the
 [third-party notices](../THIRD_PARTY_NOTICES.md) for the Apache-2.0 and MIT files.
 
+The [HCU development skill (中文)](../skills/hcu-atom-dev/SKILL.md) covers
+[process startup](../skills/hcu-atom-dev/references/startup.md),
+[model adaptation](../skills/hcu-atom-dev/references/model-adaptation.md) and
+[regression tests](../skills/hcu-atom-dev/references/validation.md).
+
 ## How it works
 
 ATOM imports `aiter` at module scope in 228 files, and several of those imports
@@ -24,20 +29,19 @@ EngineCore inherits PYTHONPATH from its parent. The Qwen4 W8A8 standalone
 and SGLang launchers use private startup directories, so other clients of
 the installed AITER package keep their regular environment. For other
 models the original environment-wide `.pth` hook is available in dedicated
-containers. See `docs/decisions/0002-compat-strategy.md`.
+containers. See the [startup decision](docs/decisions/0002-compat-strategy.md).
 
 ## Design rules
 
 1. **Prefer native operators.** The compatibility registry adds missing names.
    Signature adapters handle older interfaces inside the ATOM process.
-2. **Trigger, not policy.** Each replacement installs only when the installed
-   aiter lacks what ATOM needs; it checks the signature or the capability probe
-   rather than a version string.
+2. **Limit scope.** Check signatures and capabilities for compatibility.
+   Gate specialized paths on their model, device, layout and execution mode.
 3. **Refuse rather than guess.** Where a missing kernel's arithmetic cannot be
    reproduced honestly, the shim raises `NotImplementedError` naming the op.
    A plausible-but-wrong tensor is the one failure mode that costs days.
-4. **Observable.** `aiter.__atom_compat_added__` lists exactly what was
-   injected, per category.
+4. **Check dispatch.** `aiter.__atom_compat_added__` reports startup changes
+   and hook registrations. Confirm the actual implementation in the worker.
 
 See the [Qwen4-35B W8A8 runbook](docs/runbooks/qwen4-w8a8.md) for the
 opt-in INT8 PLE and MTP deployment on a single gfx936 or gfx938 card.
@@ -47,19 +51,28 @@ For SGLang with both HCU and ATOM plugins on gfx938, use the dedicated
 
 ## Quick start
 
-The scripts need the interpreter ATOM itself runs on (3.10+; the container has
-3.12). A distribution's system `python3` is often older and will fail at the
-`from __future__ import annotations` line — use the container's.
+For standalone language models that support eager execution, start in a
+DTK environment with Python 3.10+ and matching AITER extensions. Run from
+the repository root without a global ATOM hook. Set `MODEL` to the mounted
+checkpoint, `TP` to the required tensor parallel size, and `PORT` to an
+available port. Select the assigned devices before starting. Use the
+[model guide](../skills/hcu-atom-dev/references/model-adaptation.md) to
+identify the actual model module and any required options.
 
 ```bash
-cd hcu
-python scripts/upstream.py                 # which ATOM tree, and is it the pin
-python scripts/import_probe.py             # what the shims resolve to
-scripts/serve.sh --model <path> --tensor-parallel-size 2
+(
+  set -e
+  export ATOM_ROOT="$(pwd -P)"
+  ATOM_COMPAT_STRICT=1 python hcu/scripts/upstream.py
+  export PYTHONPATH="$ATOM_ROOT/hcu/scripts/standalone:$ATOM_ROOT/hcu:$ATOM_ROOT:$ATOM_ROOT/skills/hcu-atom-dev/scripts${PYTHONPATH:+:$PYTHONPATH}"
+  python -m atom_hcu_probe standalone
+  bash hcu/scripts/serve.sh --model "${MODEL:?}" --tensor-parallel-size "${TP:?}" \
+    --level 0 --enforce-eager --host 127.0.0.1 --port "${PORT:?}" --server-port "$PORT"
+)
 ```
 
-Set `ATOM_ROOT` to run against an ATOM checkout other than the one at the
-repository root; the pin check follows it.
+For external ATOM trees, check both the pin and the resolved module paths
+as described in the [startup guide](../skills/hcu-atom-dev/references/startup.md).
 
 ## Status
 

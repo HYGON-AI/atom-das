@@ -14,15 +14,15 @@ atom-das/
 ```
 
 上游基线固定在 `0a313c5b7770d07eec91302d0eff091678b5ac3f`（v0.1.11-168，2026-12-11）。
-`hcu/scripts/upstream.py` 校验**当前实际运行的那棵树**的 HEAD：
+用 `hcu/scripts/upstream.py` 核对所选源码的上游标记或外部 Git HEAD。
 
 ```bash
 cd hcu && python scripts/upstream.py                        # 不匹配只 WARNING
 ATOM_COMPAT_STRICT=1 python scripts/upstream.py             # 不匹配返回 1
 ```
 
-`ATOM_ROOT` 仍然可用：指向另一棵 ATOM 树时，校验与运行都用那棵树，便于在不改动本仓库的前提下
-试新版本。
+设置 `ATOM_ROOT` 可以试跑外部树。当前目录或已安装包也可能影响 Python 解析顺序，
+运行前按[启动检查](../../../skills/hcu-atom-dev/references/startup.md)核对实际来源。
 
 pin 的来源随位置而变：**仓库内的树读根目录 `UPSTREAM` 标记**（本仓库的 HEAD 是自己的历史，
 不是 ATOM 的），**指到外部树时读那棵树的 git HEAD**。
@@ -49,18 +49,12 @@ pin 的来源随位置而变：**仓库内的树读根目录 `UPSTREAM` 标记**
 
 - 容器以 root 跑在别的 uid 的 checkout 上，git 会以 "dubious ownership" 拒绝；校验用
   `-c safe.directory=*`（只作用于这一次调用），git 不可用时回落为直接读 `.git/HEAD`。
-- `bootstrap.install()` 只把结果记进 `aiter.__atom_compat_added__["upstream"]`，不抛异常：
-  它在容器里每个解释器启动时都会跑，包括永远不加载 ATOM 的那些。
+- `bootstrap.install()` 将 pin 检查结果记进 `aiter.__atom_compat_added__["upstream"]`。
+  无法读取 SHA 时，严格模式也可能显示 `pin unverified` 并返回 0。
 
 ## 升级流程
 
-```bash
-cd /path/to/atom-das
-# 在独立升级分支同步上游，保留本仓的归属文件和适配层
-rsync -a --delete --exclude '/hcu/' --exclude '/.git/' --exclude '/UPSTREAM' \
-  --exclude '/THIRD_PARTY_NOTICES.md' --exclude '/licenses/atom.LICENSE' /path/to/new/ATOM/ ./
-# 更新 UPSTREAM、许可证副本和来源清单，重新应用 README、输出及测试的本地改动
-sed -i 's/^PIN = .*/PIN = "<new commit>"/' hcu/scripts/upstream.py
-python hcu/scripts/import_probe.py --baseline > /tmp/after.txt
-diff work/logs/import-baseline.txt /tmp/after.txt
-```
+按[升级与迁移](../../../skills/hcu-atom-dev/references/upgrade.md)固定旧、新两个官方提交，
+在官方仓比较两者的增删改，再在独立升级分支同步上游文件。保留本仓特有的
+`hcu/`、`skills/`、`.agents/skills/`、质量检查工作流、许可文件和本地调整。
+对照导入前后清单检查删除和重命名，避免整树镜像同步误删本仓资产。
