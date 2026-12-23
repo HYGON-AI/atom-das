@@ -49,12 +49,13 @@ class Kernel:
         self.qsa = qsa
         self.device = torch.cuda.current_device()
         self.fly = None
-        if str(library).startswith("flydsl:"):
+        if library == "flydsl" or str(library).startswith("flydsl:"):
             from .flydsl_runtime import load, pack_weights
 
             self.pack_weights = pack_weights
             self.packed = None
-            self.resources, self.fly = load(str(library)[7:], qsa, self.device)
+            directory = None if library == "flydsl" else str(library)[7:]
+            self.resources, self.fly = load(directory, qsa, self.device)
             return
         self.lib = ct.CDLL(library)
         self.launch = self.lib.qsa_launch if qsa else self.lib.launch

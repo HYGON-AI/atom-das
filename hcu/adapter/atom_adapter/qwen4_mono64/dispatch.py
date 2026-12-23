@@ -186,6 +186,18 @@ def install_target(cls, library):
             or model.config.linear_conv_kernel_dim != 4
         ):
             return
+        if library == "flydsl":
+            # Trace once per kind before graph capture. The cached modules are
+            # shared across layers, while weight packing stays layer-local.
+            from .flydsl_runtime import load
+
+            kinds = {
+                layer.layer_type != "linear_attention"
+                for layer in model.layers
+                if layer.fused_hc
+            }
+            for qsa in sorted(kinds):
+                load(None, qsa, torch.cuda.current_device())
         for layer in model.layers:
             install(layer, library)
         mixer = model.hyper_connection_mixer

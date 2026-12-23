@@ -463,7 +463,12 @@ def check_qsa(op, w, d, x, out, buf):
 def main():
     arg = argparse.ArgumentParser()
     arg.add_argument("model")
-    arg.add_argument("library")
+    arg.add_argument(
+        "library",
+        nargs="?",
+        default="flydsl",
+        help="FlyDSL JIT (default), flydsl:<directory> or a HIP library",
+    )
     arg.add_argument("--layer", type=int, default=0)
     a = arg.parse_args()
     torch.manual_seed(47)

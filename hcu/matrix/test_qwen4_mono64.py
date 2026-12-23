@@ -87,3 +87,58 @@ def test_shared_expert_and_router_padding():
     last = packed[9][-1]
     assert torch.all(last[..., 0, :] == 256)
     assert not torch.count_nonzero(last[..., 1:, :])
+
+
+def test_mono64_backend_precedence(monkeypatch):
+    from adapter.atom_adapter.qwen4_w8a8 import _mono64_backend
+
+    flag = "ATOM_HCU_QWEN4_MONO64"
+    monkeypatch.delenv(flag, raising=False)
+    monkeypatch.delenv(flag + "_LIB", raising=False)
+    assert _mono64_backend() is None
+    monkeypatch.setenv(flag + "_LIB", "flydsl:prebuilt")
+    assert _mono64_backend() == "flydsl:prebuilt"
+    monkeypatch.setenv(flag, "0")
+    assert _mono64_backend() is None
+    monkeypatch.setenv(flag, "1")
+    assert _mono64_backend() == "flydsl"
+    monkeypatch.delenv(flag + "_LIB")
+    assert _mono64_backend() == "flydsl"
+
+
+def test_preload_target_kinds_before_forward(monkeypatch):
+    from unittest.mock import call
+
+    from adapter.atom_adapter.qwen4_mono64 import dispatch
+
+    load = Mock()
+    monkeypatch.setattr(flydsl_runtime, "load", load)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+
+    class Target:
+        def __init__(self, mtp):
+            self.return_hc_state = mtp
+            self.config = SimpleNamespace(rms_norm_eps=1e-6, linear_conv_kernel_dim=4)
+            self.layers = [
+                SimpleNamespace(layer_type=kind, fused_hc=True, forward=Mock())
+                for kind in ["linear_attention", "linear_attention", "full_attention"]
+            ]
+            self.hyper_connection_mixer = SimpleNamespace(apply_pending=Mock())
+
+    dispatch.install_target(Target, "flydsl")
+    Target(False)
+    load.assert_not_called()
+    model = Target(True)
+    assert load.call_args_list == [call(None, False, 1), call(None, True, 1)]
+    for layer in model.layers:
+        layer.forward.__wrapped__.assert_not_called()
+
+
+def test_no_module_load_during_capture(monkeypatch):
+    props = SimpleNamespace(
+        gcnArchName="gfx938", multi_processor_count=64, warp_size=64
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="before graph capture"):
+        flydsl_runtime.load(None, False, 99)

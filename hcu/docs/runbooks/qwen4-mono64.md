@@ -14,50 +14,37 @@ pages, BF16 index and draft KV, a 16-entry ReplaySSM history, and at most
 8192 tokens. PLE, state cursor commits, the final mixer, vocabulary head,
 draft model, prefill and sampling stay on their existing paths.
 
-## Build and check
+## Enable FlyDSL JIT
 
-Run from the repository root in the same DTK environment as the server.
-Set `VIEW` to the absolute path of the model view and `CARD` to an idle
-physical device. Build either backend. Keep the resulting directory
-accessible to workers for the lifetime of the service. Only load trusted
-artifacts built from the same checkout.
+From the repository root, set `VIEW` to the model view and `CARD` to an
+idle physical device. On an existing W8A8 deployment, the only additional
+switch is `ATOM_HCU_QWEN4_MONO64=1`. No separate build step is required.
 
 ```bash
 export ROCR_VISIBLE_DEVICES="${CARD:?select an idle gfx938}"
-P=hcu/adapter/atom_adapter/qwen4_mono64
-OBJ=$(mktemp -d)
+export ATOM_HCU_QWEN4_MONO64=1
 ```
 
-### FlyDSL
+During target initialization the worker traces GDN and QSA before graph
+capture. FlyDSL compiles missing artifacts and reuses its disk cache
+across restarts. With DTK 26.10 and FlyDSL `0.5.4+hcu.53a25b68`, the default
+cache is under `~/.flydsl/cache`. Set `FLYDSL_RUNTIME_CACHE_DIR` before
+startup to use a persistent, trusted, writable directory across containers.
+A cache hit still traces the kernel to derive the key from the IR, target
+and compiler settings. Look for `Mono64 FlyDSL JIT` and `cache=miss`,
+`cache=hit` or `cache=disabled` in the worker log.
 
-The offline compiler uses the device object interface and ROCDL signatures
-from FlyDSL `0.5.4+hcu.53a25b68` in DTK 26.10. No HIP C++ build is required.
+The worker extracts the device code with ATOM's Mono reader, loads it
+from memory, and checks cooperative residency. All layers of a given
+kind on the device share that module. Each layer packs its own weights
+during eager warmup. Restart after a code or weight change.
 
-```bash
-for kind in gdn qsa; do
-  ROCR_VISIBLE_DEVICES="" FLYDSL_GPU_ARCH=gfx938 \
-    python "$P/flydsl_layer.py" "$OBJ" "$kind"
-done
-export ATOM_HCU_QWEN4_MONO64_LIB="flydsl:$OBJ"
-```
-
-### HIP C++
-
-This backend loads a shared library and uses the original weight layout.
-
-```bash
-hipcc -std=c++17 -O3 -fPIC -shared --offload-arch=gfx938 \
-  -x hip "$P/mono.hip" -o "$OBJ/mono64.so"
-export ATOM_HCU_QWEN4_MONO64_LIB="$OBJ/mono64.so"
-```
-
-### Check both layer types for the chosen backend
+### Optional standalone check
 
 ```bash
 for layer in 0 3; do
-  PYTHONPATH="$PWD/hcu${PYTHONPATH:+:$PYTHONPATH}" \
-    python hcu/matrix/check_qwen4_mono64.py "${VIEW:?}" \
-      "$ATOM_HCU_QWEN4_MONO64_LIB" --layer "$layer"
+  PYTHONPATH="$PWD/hcu:$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+    python hcu/matrix/check_qwen4_mono64.py "${VIEW:?}" --layer "$layer"
 done
 ```
 
@@ -71,8 +58,8 @@ requests before drawing conclusions about accuracy or latency.
 
 ## Serve and verify dispatch
 
-Keep the chosen library variable set. Enable the existing segments for
-the draft and for batches outside the Mono64 path.
+Keep the Mono64 switch set. Enable the existing segments for the draft
+and for batches outside the Mono64 path.
 
 ```bash
 export ATOM_ROOT="$PWD" ATOM_LOADER_NUM_THREADS=4
@@ -90,9 +77,8 @@ bash hcu/scripts/serve.sh --model "$VIEW" --served-model-name qwen4-35b-a3b \
 Check the worker logs for `Mono64 GDN layer` and `Mono64 QSA layer`
 with resources for 30 GDN and 10 QSA layers. The FlyDSL path reports
 `'backend': 'FlyDSL'` in the resource dictionary. The upstream gfx950 Mono
-switch is independent. To compare with segments, unset
-`ATOM_HCU_QWEN4_MONO64_LIB` and restart with the same options. Rebuild
-into a new directory and restart whenever the device code changes.
+switch is independent. To compare with segments, set
+`ATOM_HCU_QWEN4_MONO64=0` and restart with the same options.
 
 The [dispatcher](../../adapter/atom_adapter/qwen4_mono64/dispatch.py)
 wraps the MTP target after model construction. It reuses the previous
@@ -102,6 +88,36 @@ layer is applied once before PLE. A completed Mono64 layer passes no pending
 contribution to its successor. Once selected, a bad ABI, failed residency
 check or launch error raises an exception. Retrying after state writes could
 update a cache twice.
+
+## Optional prebuilt backends
+
+When `ATOM_HCU_QWEN4_MONO64` is unset, the legacy
+`ATOM_HCU_QWEN4_MONO64_LIB` selects prebuilt FlyDSL objects or a HIP C++
+library. With both variables unset, Mono64 is off. An explicit `1` or `0`
+takes precedence over the library. Use only trusted artifacts from the
+same checkout. Pass the library setting as the second positional argument
+to the standalone check to test that backend.
+
+```bash
+unset ATOM_HCU_QWEN4_MONO64
+P=hcu/adapter/atom_adapter/qwen4_mono64
+OBJ=$(mktemp -d)
+for kind in gdn qsa; do
+  ROCR_VISIBLE_DEVICES="" FLYDSL_GPU_ARCH=gfx938 \
+    PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+    python "$P/flydsl_layer.py" "$OBJ" "$kind"
+done
+export ATOM_HCU_QWEN4_MONO64_LIB="flydsl:$OBJ"
+```
+
+For HIP C++ with the original weight layout, use the same `P` and `OBJ`
+and replace the FlyDSL build and export with these commands.
+
+```bash
+hipcc -std=c++17 -O3 -fPIC -shared --offload-arch=gfx938 \
+  -x hip "$P/mono.hip" -o "$OBJ/mono64.so"
+export ATOM_HCU_QWEN4_MONO64_LIB="$OBJ/mono64.so"
+```
 
 ## Grid and memory contract
 

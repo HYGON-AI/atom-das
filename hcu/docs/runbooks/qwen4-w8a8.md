@@ -101,9 +101,10 @@ local table before starting the process.
 
 ## gfx938 single-request segments
 
-For one cooperative kernel per target layer, see the
-[Mono64 build and verification guide](qwen4-mono64.md). Without
-`ATOM_HCU_QWEN4_MONO64_LIB`, segment dispatch is unchanged.
+Set `ATOM_HCU_QWEN4_MONO64=1` for one cooperative kernel per target layer
+during single-request MTP3 verification. The worker builds or loads the
+FlyDSL kernels at startup. See the [Mono64 guide](qwen4-mono64.md) for
+requirements, cache settings and verification. Mono64 is off by default.
 
 Keep the three decode options above enabled for the FP8 KV baseline.
 Enable these switches before launching the server to try the segments.

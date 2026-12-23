@@ -1,14 +1,16 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline FlyDSL code generation for a 64-CTA, four-row gfx938 layer."""
+"""FlyDSL code generation for a 64-CTA, four-row gfx938 layer."""
 
+import logging
+from time import perf_counter
 from types import SimpleNamespace
 
 import flydsl.compiler as fc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import gpu, rocdl, arith
+from flydsl._mlir.dialects import rocdl, arith
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.compiler.extern_link import ExternFunction
 
@@ -903,6 +905,10 @@ def sparse(a, d):
 
 
 def generate(qsa):
+    """Trace a specialization and return its cached or freshly built ELF."""
+    from atom.mono.runtime.code_objects import launcher_code_objects
+
+    start = perf_counter()
     # The HC down projection stages 4 x 8192 BF16 values. After the
     # last MMAC, a CTA barrier releases this storage for FP32 partials.
     lds_size = 16384
@@ -967,26 +973,16 @@ def generate(qsa):
         layer([word] * 43).launch(grid=(64, 1, 1), block=(1024, 1, 1), stream=stream)
 
     fc.compile(trace_layer, 0, compile_only=True)
-    # Same FlyDSL artifact interface as atom.mono.runtime.code_objects. Read
-    # the device ELF without importing ATOM or creating a device context.
-    elf = []
-
-    def visit(op):
-        if op.name == "gpu.binary":
-            for obj in ir.ArrayAttr(op.attributes["objects"]):
-                elf.append(bytes(gpu.ObjectAttr(obj).object))
-        return ir.WalkResult.ADVANCE
-
-    with ir.Context() as ctx:
-        ctx.load_all_available_dialects()
-        ir.Module.parse(trace_layer._last_compiled[1]._ir_text).operation.walk(visit)
-    if (
-        len(elf) != 1
-        or not elf[0].startswith(b"\x7fELF")
-        or name.encode() not in elf[0]
-        or b"gfx938" not in elf[0]
-    ):
+    elf = launcher_code_objects(trace_layer)
+    if len(elf) != 1 or name.encode() not in elf[0] or b"gfx938" not in elf[0]:
         raise RuntimeError("expected one gfx938 code object for " + name)
+    info = trace_layer.cache_info()
+    logging.getLogger("atom").info(
+        "Mono64 FlyDSL JIT %s cache=%s elapsed=%.2fs",
+        name,
+        "disabled" if info is None else "hit" if info.hits else "miss",
+        perf_counter() - start,
+    )
     return elf[0]
 
 

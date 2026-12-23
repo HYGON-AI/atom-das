@@ -9,6 +9,13 @@ import os
 from adapter.atom_adapter import posthoc
 
 
+def _mono64_backend():
+    enabled = os.getenv("ATOM_HCU_QWEN4_MONO64")
+    if enabled is None:
+        return os.getenv("ATOM_HCU_QWEN4_MONO64_LIB")
+    return "flydsl" if enabled == "1" else None
+
+
 def _patch(module):
     import aiter
     from aiter.jit.utils.chip_info import get_gfx
@@ -95,7 +102,7 @@ def _patch(module):
 
     module.Qwen4ExpDecoderLayer.__init__ = init
     module.Qwen4ExpSparseMoeBlock = Experts
-    library = os.getenv("ATOM_HCU_QWEN4_MONO64_LIB")
+    library = _mono64_backend()
     mono64 = library and get_gfx() == "gfx938"
     if mono64:
         from .qwen4_mono64.dispatch import install_target

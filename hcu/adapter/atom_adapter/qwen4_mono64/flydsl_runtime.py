@@ -68,6 +68,8 @@ def load(directory, qsa, device):
         or props.warp_size != 64
     ):
         raise RuntimeError("Mono64 FlyDSL requires a 64-CU gfx938 with wave64")
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("load Mono64 FlyDSL modules before graph capture")
     hip = ct.CDLL("libamdhip64.so")
     n = ct.c_int()
     check(
@@ -78,8 +80,17 @@ def load(directory, qsa, device):
         raise RuntimeError("cooperative launch unavailable")
     kind = "qsa" if qsa else "gdn"
     module, fn = P(), P()
-    path = Path(directory) / f"{kind}.co"
-    check(hip.hipModuleLoad(ct.byref(module), bytes(path)), "hipModuleLoad")
+    if directory is None:
+        from .flydsl_layer import generate
+
+        image = generate(qsa)
+        check(
+            hip.hipModuleLoadData(ct.byref(module), ct.c_char_p(image)),
+            "hipModuleLoadData",
+        )
+    else:
+        path = Path(directory) / f"{kind}.co"
+        check(hip.hipModuleLoad(ct.byref(module), bytes(path)), "hipModuleLoad")
     check(
         hip.hipModuleGetFunction(
             ct.byref(fn), module, ("mono64_" + kind + "_packed").encode()
