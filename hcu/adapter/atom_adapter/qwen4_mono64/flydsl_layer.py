@@ -400,7 +400,8 @@ def experts(a, gu, gs, down, ds, out):
     ys = [F(0.0) for _ in range(2)]
     first = a.wave * 8 + lane // 16
     # Keep two adjacent output groups live across the same nine routes.
-    for j in fx.range(9):
+    # Full unrolling keeps nine expert tiles live on newer clang-22 builds.
+    for j in fx.range(9, unroll=1):
         r = first // 2048 * 9 + j
         row = s.ids[r] * 2048 + first % 2048
         for part in fx.range_constexpr(2):

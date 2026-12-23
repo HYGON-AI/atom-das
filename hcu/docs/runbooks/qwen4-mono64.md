@@ -11,8 +11,10 @@ This is an opt-in path for standalone ATOM, TP1 without EP, on a 64-CU
 gfx938 with wave64. Start with the checkpoint, tokenizer and pinned-memory
 requirements in the [W8A8 runbook](qwen4-w8a8.md). Use FP8 KV with 16-token
 pages, BF16 index and draft KV, a 16-entry ReplaySSM history, and at most
-8192 tokens. PLE, state cursor commits, the final mixer, vocabulary head,
-draft model, prefill and sampling stay on their existing paths.
+8192 tokens. PLE, state cursor commits, the final mixer, vocabulary projection,
+draft model, prefill and sampling run outside the cooperative kernel.
+Keep the nine-route down projection loop rolled. Full unrolling on some
+clang-22 builds increases VGPR usage without changing CTA residency.
 
 ## Enable FlyDSL JIT
 
@@ -88,6 +90,21 @@ layer is applied once before PLE. A completed Mono64 layer passes no pending
 contribution to its successor. Once selected, a bad ABI, failed residency
 check or launch error raises an exception. Retrying after state writes could
 update a cache twice.
+
+### Multiple requests
+
+For four concurrent requests, use `--max-num-seqs 4`,
+`--cudagraph-capture-sizes '[1,2,3,4]'` and
+`--max-num-batched-tokens 4096`. The 96 GB validation setup used
+`--gpu-memory-utilization 0.85` and `--no-enable_prefix_caching`.
+MTP3 verification at batch sizes 2, 3 and 4 uses the existing batched
+layers with 8, 12 and 16 rows. A single remaining request can run Mono64.
+
+The [W8A8 optimizations](qwen4-w8a8.md) for the vocabulary projection
+and MoE also run when Mono64 is off. To isolate the cooperative kernel,
+compare the same revision with the switch on and off. To measure
+concurrent latency, include requests arriving while others decode.
+Their prefill work can delay token delivery for those active requests.
 
 ## Optional prebuilt backends
 

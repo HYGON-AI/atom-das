@@ -160,3 +160,31 @@ def test_gemm_fp8_out():
         torch.cuda.current_stream().synchronize()
     ref = (x.float() * sa) @ (w.float() * sb).T
     assert (buf.float() - ref).norm() / ref.norm() < 0.01
+
+
+@torch.inference_mode()
+def test_qwen4_small_vocab_gemm(monkeypatch):
+    from adapter.aiter_adapter.tuned_gemm import TunedGemm
+
+    ge = TunedGemm()
+    if not ge._bf16:
+        pytest.skip("requires gfx938 BF16 tuning build")
+    torch.manual_seed(938)
+    w = torch.randn(248320, 2048, dtype=torch.bfloat16, device="cuda")
+    monkeypatch.setattr(
+        ge, "apply_skinny", lambda *args: pytest.fail("unexpected row-wise GEMV")
+    )
+    for m in (1, 2, 3, 4):
+        x = w.new_empty((1, m, 2048)).normal_()
+        out = w.new_empty((1, m, w.size(0) * 2))[..., ::2]
+        assert ge.mm(x, w, out=out) is out
+        torch.testing.assert_close(out, ge.mm(x[0], w).unsqueeze(0), rtol=0, atol=0)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            y = ge.mm(x, w)
+        x.normal_()
+        graph.replay()
+        ref = x.float() @ w.float().T
+        assert y.shape == ref.shape and y.is_contiguous()
+        assert (ref - y).norm() / ref.norm() < 0.004
+        assert torch.equal(y, ge.mm(x, w))

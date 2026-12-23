@@ -99,6 +99,20 @@ eager inference outside capture. Use `AITER_GFX938_EAGER_PREFILL=0` to
 disable that route or `AITER_GFX938_BF16_GEMM=0` to disable the entire
 local table before starting the process.
 
+The local W8A8 MoE implementation handles 3 and 5 through 4096 rows.
+It uses 64 output columns and a reduction tile of 256 for 8, 12 and
+16 MTP3 verification rows. For large prompts the sort and both expert
+GEMMs use the same 32, 64 or 128 row tile. A native provider without
+an advertised `MAX_MOE_ROWS` keeps its 512-row limit.
+
+On the supported BF16 tuning build, the target and draft use one GEMM
+for up to four rows against the raw `[248320, 2048]` vocabulary weight.
+One or two rows are zero-padded to four to avoid repeated GEMV calls.
+Only live logits reach the sampler. The GEMM accumulation order can
+change BF16 rounding near ties. `AITER_GFX938_BF16_GEMM=0` disables
+this choice along with the local table. Leave `ATOM_HCU_QWEN4_FLYDSL_HEAD`
+unset to measure this route.
+
 ## gfx938 single-request segments
 
 Set `ATOM_HCU_QWEN4_MONO64=1` for one cooperative kernel per target layer

@@ -189,6 +189,16 @@ class TunedGemm(NativeTunedGemm):
         inp_view = inp.view(-1, inp.size(-1)) if batched else inp
         m, k = inp_view.shape
         n = weights.shape[0]
+        # Each Qwen4 vocabulary projection reads 970 MiB of BF16 weights.
+        # Skinny GEMV streams it once per row. On this build torch also
+        # uses GEMV for M <= 2, so pad those inputs to a four-row GEMM.
+        if m <= 4 and (n, k) == (248320, 2048):
+            x = inp_view
+            if m <= 2:
+                x = torch.nn.functional.pad(x, (0, 0, 0, 4 - m))
+            logits = torch.nn.functional.linear(x, weights)[:m]
+            return logits.view(*inp.shape[:-1], n) if batched else logits
+
         tuned = self._bf16_solution(m, n, k)
         if tuned is None:
             return super().mm(inp, weights, bias, otype, scale_a, scale_b, scale_c)

@@ -93,6 +93,7 @@ def _patch(module):
             from .qwen4_prefill import install_gdn, install_qsa
 
             self.mlp.prefill_experts = prefill.moe_w8a8_prefill
+            self.mlp.max_moe_rows = vars(prefill).get("MAX_MOE_ROWS", 512)
             if layer_type == "linear_attention":
                 install_gdn(self.linear_attn.attn.impl, prefill)
             else:
