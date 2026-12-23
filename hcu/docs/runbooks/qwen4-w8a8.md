@@ -101,6 +101,10 @@ local table before starting the process.
 
 ## gfx938 single-request segments
 
+For one cooperative kernel per target layer, see the
+[Mono64 build and verification guide](qwen4-mono64.md). Without
+`ATOM_HCU_QWEN4_MONO64_LIB`, segment dispatch is unchanged.
+
 Keep the three decode options above enabled for the FP8 KV baseline.
 Enable these switches before launching the server to try the segments.
 
