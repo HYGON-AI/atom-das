@@ -528,6 +528,36 @@ def batched_inputs(batch, qsa, scale, rows):
     return cache
 
 
+def check_shared_routes(op, w, d, x, cache, buf):
+    # A padded GDN slot has zero attention output. Equal residual streams
+    # then give every token exactly the same eight routed experts. Change
+    # the inputs on graph replay to catch stale expert lists in either
+    # direction, including a return to the highly overlapping case.
+    cache[5].fill_(-1)
+    out = torch.empty_like(x)
+    ref = torch.empty_like(x)
+    tile = op.workspace(4)
+    first = x[:1].clone()
+    original = x.clone()
+    run = op.bind(w, d, cache, x, out, buf)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for shared in (True, False, True):
+        x.copy_(first.expand_as(x) if shared else original)
+        for i in range(x.size(0) // 4):
+            single = [*cache[:5], cache[5][i : i + 1], cache[6][i : i + 1], cache[7]]
+            sl = slice(i * 4, i * 4 + 4)
+            op.bind(w, d, single, x[sl], ref[sl], buf[:tile])()
+        out.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(out, ref)
+        ids = torch.cat([views(part)["ids"] for part in buf.split(tile)])
+        distinct = ids.unique().numel()
+        assert distinct == 9 if shared else distinct > 9
+        print("batch", x.size(0) // 4, "active experts", distinct, "graph match")
+
+
 def check_batch(path, layer, draft):
     qsa = draft or layer % 4 == 3
     op = Kernel("flydsl", qsa, batched=True, draft=draft)
@@ -583,6 +613,8 @@ def check_batch(path, layer, draft):
                     )
                 print("draft PyTorch relative error", rel(out, want))
             print("batch", batch, "rows per request", rows, "match")
+            if not qsa and batch >= 3:
+                check_shared_routes(op, w, d, x, c, buf)
 
 
 def main():

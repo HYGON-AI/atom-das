@@ -149,13 +149,33 @@ runs the final mixer and projects the vocabulary. Each subsequent
 proposal needs a new decoder call. Prefill and unsupported layouts retain
 their original path.
 
-For a stage requiring W blocks per tile, physical block b handles tasks
-b, b + 64, ... below W times the tile count. Integer division by W selects
-the tile, and the remainder selects its local block. This lets four
-requests fill all 64 blocks during HC normalization (16 per tile).
-Stages with grid barriers use W = 64 so every block takes the same number
-of iterations. Other stages synchronize the grid only after the task loop.
-The grid always has 64 blocks of 1,024 threads with 64 KiB LDS per block.
+### Parallel target verification
+
+The cooperative grid has 64 blocks of 1,024 threads with 64 KiB LDS per
+block. For two to four requests, narrow stages assign successive blocks
+to different requests. In a stage with W tasks per request, task j is
+handled by physical block j modulo 64. The request is j modulo B and
+the local block is the integer quotient of j by B.
+
+Full-grid stages make B turns. On turn k, physical block b keeps its
+local work index b and advances to request
+`(k + floor(b / 16)) mod B`. With four requests, each gets 16 blocks
+per turn. With three, the extra 16 blocks rotate between requests.
+Each pair of GDN blocks processing a head stays together through the
+replay barrier. Convolution finishes for the whole batch before replay.
+QSA cache writes, pooling, ranking, merging and selection each finish
+across the batch before their results are read. Only stages with an
+equal number of turns on all blocks can synchronize the grid inside a
+turn. The draft retains its original four-row schedule.
+
+The projection waves use all four MMAC accumulator slots for up to 16
+tokens. After routing, each block builds an identical compact list of
+active experts in LDS. The grid splits each expert's gate/up projection
+over two blocks and its down projection over eight. All tokens sharing
+an expert use the same weight panel. The down projection stores FP32
+partials over the previous HC and attention buffers after their last
+read. The final reduction preserves the eight routed experts' order and
+adds the shared expert last.
 
 Target weights are packed once and shared by both verification variants.
 Scratch is global memory per tile (429,040 bytes for GDN and 798,752 for
@@ -164,9 +184,10 @@ The QSA variants advance the page table, slot mappings and mRoPE input
 together. The standalone `--batch` check compares output and persistent
 state against independent single-request calls and exercises graph replay.
 
-Benchmark both switches separately. Full-grid stages such as attention
-still process one tile at a time. A larger batch can have higher
-per-token latency than the existing batched operators.
+For three and four requests, the GDN check also replays one graph with
+identical and then different expert choices. Benchmark both switches
+separately. The weight reuse depends on how many distinct experts the
+batch selects. Measure acceptance and latency for your traffic.
 
 The [W8A8 optimizations](qwen4-w8a8.md) for the vocabulary projection
 and MoE also run when Mono64 is off. To isolate the cooperative kernel,
