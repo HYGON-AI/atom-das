@@ -6,6 +6,8 @@
 import ctypes as ct
 import torch
 
+from . import SHORT_PAGES, max_qsa_pages
+
 B, INT8, F, U = torch.bfloat16, torch.int8, torch.float32, torch.int32
 HC = [(B, 8192), (B, 260, 8192), (B, 8192, 256)]
 WEIGHTS = HC * 2 + [
@@ -47,6 +49,7 @@ class Kernel:
 
     def __init__(self, library, qsa=False):
         self.qsa = qsa
+        self.max_pages = max_qsa_pages(library)
         self.device = torch.cuda.current_device()
         self.fly = None
         if library == "flydsl" or str(library).startswith("flydsl:"):
@@ -78,7 +81,7 @@ class Kernel:
             a = pointers(
                 weights, WEIGHTS[:6] + [(INT8, 9216, 2048), (F, 9216)] + WEIGHTS[8:]
             )
-            b = qsa_pointers(d, cache)
+            b = qsa_pointers(d, cache, self.max_pages)
         else:
             spec = [
                 (B, n, 6, 8192),
@@ -138,7 +141,7 @@ class Kernel:
         return run
 
 
-def qsa_pointers(d, cache):
+def qsa_pointers(d, cache, max_pages=SHORT_PAGES):
     raw, keys, axes, k, v, ks, vs, table, slots, cslots, logical, pos = cache
     pages = raw.size(0)
     size = table.numel()
@@ -146,7 +149,7 @@ def qsa_pointers(d, cache):
     L = torch.int64
     E = torch.float8_e4m3fn
     if (
-        not 1 <= size <= 512
+        not 1 <= size <= max_pages
         or not 1 <= pages <= 200000
         or cos.dtype not in (B, F)
         or pos.dtype not in (U, L)

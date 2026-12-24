@@ -9,6 +9,7 @@ from functools import wraps
 import torch
 from atom.utils.forward_context import get_forward_context
 
+from . import max_qsa_pages
 from .runtime import Kernel
 
 
@@ -45,7 +46,7 @@ def _delta(layer, ctx, md):
     return a.in_proj_qkvz, a.out_proj, d, c
 
 
-def _qsa(layer, ctx, positions):
+def _qsa(layer, ctx, positions, library):
     a = layer.self_attn
     idx = a.indexer
     rope = a.rotary_emb
@@ -64,7 +65,7 @@ def _qsa(layer, ctx, positions):
         or not getattr(rope, "mrope_interleaved", False)
         or list(rope.mrope_section) != [11, 11, 10]
         or qsa.block_tables.size(0) != 1
-        or qsa.block_tables.size(1) > 512
+        or not 1 <= qsa.block_tables.size(1) <= max_qsa_pages(library)
     ):
         return None
     md = qsa.for_tokens(4)
@@ -131,7 +132,7 @@ def install(layer, library):
             or md.spec_state_indices_in_tensor is not None
         ):
             return fallback()
-        parts = _qsa(layer, ctx, positions) if qsa else _delta(layer, ctx, md)
+        parts = _qsa(layer, ctx, positions, library) if qsa else _delta(layer, ctx, md)
         if parts is None:
             return fallback()
         proj, output, d, c = parts

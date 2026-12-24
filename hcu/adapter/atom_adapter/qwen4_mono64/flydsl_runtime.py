@@ -9,6 +9,8 @@ from pathlib import Path
 
 import torch
 
+from . import CANDIDATE_KEYS, QSA_BYTES
+
 P = ct.c_void_p
 # DTK hip_runtime_defines.h and driver_types.h. Fail closed if the runtime
 # cannot report cooperative support or residency for the loaded function.
@@ -103,12 +105,13 @@ def load(directory, qsa, device):
         return n.value
 
     limit = attr(MAX_THREADS)
+    qsa_workspace = QSA_BYTES + (8 * CANDIDATE_KEYS if directory is None else 0)
     meta = dict(
         backend="FlyDSL",
         lds=attr(SHARED_BYTES),
         private=attr(LOCAL_BYTES),
         registers=attr(NUM_REGS),
-        workspace=536608 if qsa else 429040,
+        workspace=qsa_workspace if qsa else 429040,
     )
     check(
         hip.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(

@@ -14,6 +14,12 @@ from flydsl._mlir.dialects import rocdl, arith
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.compiler.extern_link import ExternFunction
 
+if __package__:
+    from . import QSA_BYTES, SHORT_PAGES
+else:
+    # Also support the prebuilt backend's direct script invocation.
+    from hcu.adapter.atom_adapter.qwen4_mono64 import QSA_BYTES, SHORT_PAGES
+
 I32, I64, F, B = fx.Int32, fx.Int64, fx.Float32, fx.BFloat16
 trace = ASTRewriter.transform
 # DTK's device library supplies the same convergent barrier as this_grid().sync().
@@ -66,7 +72,8 @@ def fields(scratch):
             assert offset == 429040
         values[name] = ptr(scratch + I64(offset), dtype)
         offset += size * {B: 2, fx.Int8: 1, I32: 4, F: 4, I64: 8}[dtype]
-    assert (offset + 15) // 16 * 16 == 536608
+    assert (offset + 15) // 16 * 16 == QSA_BYTES
+    values["candidates"] = ptr(scratch + I64(QSA_BYTES), I64)
     return SimpleNamespace(**values)
 
 
@@ -682,7 +689,9 @@ def pool(a, d):
 
 def length(d, r):
     p = d.logical[r]
-    return ((d.slots[r] >= 0) & (p >= 0) & (p < 8192)).select(I32(p) + 1, I32(0))
+    return ((d.slots[r] >= 0) & (p >= 0) & (p < d.width * 16)).select(
+        I32(p) + 1, I32(0)
+    )
 
 
 def physical(d, t):
@@ -693,26 +702,31 @@ def physical(d, t):
 
 
 @trace
+def score_key(d, s, lane, r, n, col):
+    # 17 low bits hold a reversed 1-based ID for up to 65536 groups.
+    # Valid zero scores sort ahead of padding, with lower IDs first.
+    slot = physical(d, col * 4)
+    key = I64(0)
+    if (col < n) & (slot >= 0):
+        k = [F(d.compressed[(slot // 4) * 128 + i * 16 + lane % 16]) for i in range(8)]
+        score = F(0.0)
+        for h in fx.range_constexpr(4):
+            q = [F(s.iq[r * 512 + h * 128 + i * 16 + lane % 16]) for i in range(8)]
+            p = [k[i] * q[i] + k[i + 4] * q[i + 4] for i in range(4)]
+            v = reduce_wave((p[0] + p[2]) + (p[1] + p[3]), 16)
+            score = score + fx.max(v, F(0.0))
+        key = I64(score.bitcast(I32)) * 131072 + I64(65536 - col)
+    return key
+
+
+@trace
 def scores(a, d):
     lane, b, s = a.lane, a.b, a.s
     r = b // 16
     n = length(d, r) // 4
     for j in fx.range_constexpr(2):
         col = b % 16 * 64 + a.t // 16 + j * 1024
-        slot = physical(d, col * 4)
-        key = I64(0)
-        if (col < n) & (slot >= 0):
-            k = [
-                F(d.compressed[(slot // 4) * 128 + i * 16 + lane % 16])
-                for i in range(8)
-            ]
-            score = F(0.0)
-            for h in fx.range_constexpr(4):
-                q = [F(s.iq[r * 512 + h * 128 + i * 16 + lane % 16]) for i in range(8)]
-                p = [k[i] * q[i] + k[i + 4] * q[i + 4] for i in range(4)]
-                v = reduce_wave((p[0] + p[2]) + (p[1] + p[3]), 16)
-                score = score + fx.max(v, F(0.0))
-            key = I64(score.bitcast(I32)) * 4096 + I64(2048 - col)
+        key = score_key(d, s, lane, r, n, col)
         if lane % 16 == 0:
             s.rank[r * 2048 + col] = key
 
@@ -735,6 +749,91 @@ def wave_sort(lane, x, level, idx, steps):
 
 
 @trace
+def sort_tile(a, buf, x, y):
+    t = a.t
+    for k in fx.range_constexpr(1, 7):
+        x = wave_sort(a.lane, x, 1 << k, t, 1 << k)
+        y = wave_sort(a.lane, y, 1 << k, t + 1024, 1 << k)
+    buf[t] = x
+    buf[t + 1024] = y
+    fx.gpu.barrier()
+    for i in fx.range(6, 11):
+        level = I32(2) << i
+        for j in fx.range(i - 5):
+            stride = I32(1) << (i - j)
+            lo = t * 2 - (t & (stride - 1))
+            hi = lo + stride
+            x, y = buf[lo], buf[hi]
+            same = (x > y) == ((lo & level) == 0)
+            low, high = same.select(x, y), same.select(y, x)
+            if stride == 64:
+                low = wave_sort(a.lane, low, level, lo, 64)
+                high = wave_sort(a.lane, high, level, hi, 64)
+            buf[lo] = low
+            buf[hi] = high
+            fx.gpu.barrier()
+
+
+def merge_pairs(a, buf, x, y):
+    # The larger half of two oppositely ordered lists is bitonic.
+    # Use disjoint LDS regions so a wave never overwrites a peer's input.
+    t = a.t
+    x = (x > y).select(x, y)
+    for j in (256, 128, 64):
+        buf[t] = x
+        fx.gpu.barrier()
+        y = buf[t ^ j]
+        x = ((x > y) == ((t & j) == 0)).select(x, y)
+        buf = buf + 1024
+    return wave_sort(a.lane, x, 2048, t, 64)
+
+
+@trace
+def merge_lists(a, buf, src):
+    t = a.t
+    pos = t + (t // 512) * 512
+    x = merge_pairs(a, buf, src[pos], src[pos ^ 1023])
+    buf[t + 3072] = x
+    fx.gpu.barrier()
+    y = buf[3072 + (t ^ 1023)]
+    x = merge_pairs(a, buf, x, y)
+    buf[t] = x
+    fx.gpu.barrier()
+
+
+@trace
+def long_scores(a, d):
+    # Each 16-lane group scores one key. A CTA sorts its first 2048
+    # keys, then preserves the best 512 while adding 1536 at a time.
+    b, t, s = a.b, a.t, a.s
+    r = b // 16
+    n = length(d, r) // 4
+    start = b % 16 * 64
+    buf = fx.recast_iter(I64, a.lds)
+    # Across the row the first tile covers 32768 groups and each
+    # subsequent tile covers another 16 * 1536 groups.
+    tiles = 1 + fx.max(n - start - 32768 + 24575, I32(0)) // 24576
+    for i in fx.range(tiles, unroll=1):
+        for j in fx.range((i == 0).select(I32(0), I32(8)), 32, unroll=1):
+            col = start + i * 24576 + j * 1024 + t // 16
+            key = score_key(d, s, a.lane, r, n, col)
+            if t % 16 == 0:
+                buf[j * 64 + t // 16] = key
+        fx.gpu.barrier()
+        sort_tile(a, buf, buf[t], buf[t + 1024])
+    if t < 512:
+        s.candidates[b * 512 + t] = buf[t]
+    grid()
+    # Four groups of four sorted lists per row. The final merge and
+    # expansion reuse the short-context path after the next grid barrier.
+    if b < 16:
+        src = s.candidates + b * 2048
+        merge_lists(a, buf, src)
+        if t < 512:
+            s.rank[b * 512 + t] = buf[t]
+
+
+@trace
 def select_rows(a, d):
     r, t, s = a.b, a.t, a.s
     if r < 4:
@@ -743,29 +842,11 @@ def select_rows(a, d):
         keep = fx.min(groups, I32(512)) * 4
         buf = fx.recast_iter(I64, a.lds)
         if groups > 512:
-            x = s.rank[r * 2048 + t]
-            y = s.rank[r * 2048 + t + 1024]
-            for k in fx.range_constexpr(1, 7):
-                x = wave_sort(a.lane, x, 1 << k, t, 1 << k)
-                y = wave_sort(a.lane, y, 1 << k, t + 1024, 1 << k)
-            buf[t] = x
-            buf[t + 1024] = y
-            fx.gpu.barrier()
-            for i in fx.range(6, 11):
-                level = I32(2) << i
-                for j in fx.range(i - 5):
-                    stride = I32(1) << (i - j)
-                    lo = t * 2 - (t & (stride - 1))
-                    hi = lo + stride
-                    x, y = buf[lo], buf[hi]
-                    same = (x > y) == ((lo & level) == 0)
-                    low, high = same.select(x, y), same.select(y, x)
-                    if stride == 64:
-                        low = wave_sort(a.lane, low, level, lo, 64)
-                        high = wave_sort(a.lane, high, level, hi, 64)
-                    buf[lo] = low
-                    buf[hi] = high
-                    fx.gpu.barrier()
+            src = s.rank + r * 2048
+            if d.width > SHORT_PAGES:
+                merge_lists(a, buf, src)
+            else:
+                sort_tile(a, buf, src[t], src[t + 1024])
         for i in fx.range_constexpr(3):
             col = t + i * 1024
             if col < 2051:
@@ -773,7 +854,7 @@ def select_rows(a, d):
                 if col < keep:
                     tok = col
                     if groups > 512:
-                        tok = (2048 - (I32(buf[col // 4]) & 4095)) * 4 + col % 4
+                        tok = (65536 - (I32(buf[col // 4]) & 131071)) * 4 + col % 4
                 s.selected[r * 2051 + col] = (tok < n).select(tok, I32(-1))
 
 
@@ -897,7 +978,11 @@ def sparse(a, d):
         | (length(d, 2) >= 2052)
         | (length(d, 3) >= 2052)
     ):
-        scores(a, d)
+        # All CTAs take the same branch before any collective barrier.
+        if d.width > SHORT_PAGES:
+            long_scores(a, d)
+        else:
+            scores(a, d)
     grid()
     select_rows(a, d)
     grid()

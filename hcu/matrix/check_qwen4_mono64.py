@@ -80,7 +80,7 @@ def load(path, layer):
     ]
     if qsa:
         freq = 10000000.0 ** (-torch.arange(32, device="cuda") / 32)
-        angle = torch.arange(8192, device="cuda")[:, None] * freq
+        angle = torch.arange(262144, device="cuda")[:, None] * freq
         d = [
             q("indexer.index_qk_proj.weight"),
             q("q_norm.weight"),
@@ -189,11 +189,13 @@ def reference(x, w, d, c):
     return finish(x, w, inj, core, dict(proj=proj, ba=ba, cv=cv, core=core))
 
 
-def finish(x, w, inj, core, trace):
+def finish(x, w, inj, core, trace, router_logits=None):
     attn = b(core @ w[8].float().T)
     h1 = b(x.float().view(4, 4, -1) + inj[:, :, None] * attn[:, None, :])
     m, gate = mix(h1, w[3:])
     logits = b(m @ w[9].float().T)
+    if router_logits is not None:
+        logits = router_logits
     ids = logits[:, :256].argsort(dim=-1, descending=True, stable=True)[:, :8]
     prob = logits.gather(1, ids).softmax(-1)
     ids = torch.cat([ids, torch.full_like(ids[:, :1], 256)], 1)
@@ -252,7 +254,7 @@ def rel(x, y):
 
 def qsa_inputs(past):
     device = "cuda"
-    pages = 512
+    pages = max(512, (past + 19) // 16)
     table = torch.randperm(pages, device=device, dtype=U)[None, :]
     p = torch.arange(past, past + 4, device=device)
     slots = table[0, p // 16].long() * 16 + p % 16
@@ -371,7 +373,7 @@ def replay_check(run, out, c):
 
 
 def check_selection(buf, c, selected):
-    # Read the actual pre-sort keys as well as the selected logical IDs.
+    # Short tables retain all unsorted keys. Long tables retain only finalists.
     qoff = 429040 + 4 * 640 * 2
     query = buf[qoff : qoff + 4096].view(B).view(4, 4, 128).float()
     rank = buf[qoff + 4096 : qoff + 4096 + 65536].view(torch.int64).view(4, 2048)
@@ -386,22 +388,38 @@ def check_selection(buf, c, selected):
         diff.append(int((~torch.isin(got, t)).sum()))
         groups = n // 4
         if groups > 512:
-            best = rank[r, :groups].argsort(descending=True)[:512]
-            assert torch.equal(best, got[:2048:4] // 4)
+            best = got[:2048:4] // 4
+            if groups <= 2048 and c[7].numel() <= 512:
+                assert torch.equal(
+                    best, rank[r, :groups].argsort(descending=True)[:512]
+                )
             ids = torch.arange(groups, device="cuda")
             addr = c[7][0, ids // 4] * 4 + ids % 4
             keys = c[1].view(-1, 128)[addr].float()
             scores = (query[r] @ keys.T).relu().sum(0)
             exact = scores.argsort(descending=True, stable=True)[:512]
             shadow.append(int((~torch.isin(best, exact)).sum()))
+            if c[7].numel() > 512:
+                assert torch.equal(best, exact), (r, (best != exact).sum())
+                offsets = torch.arange(4, device=got.device)
+                assert torch.equal(got[:2048].view(-1, 4), exact[:, None] * 4 + offsets)
+                assert torch.equal(
+                    got[2048:], torch.arange(groups * 4, n, device=got.device)
+                )
     return diff, shadow
 
 
 def check_qsa(op, w, d, x, out, buf):
     # Keep earlier fixtures stable. At past=2048 only the last query has
     # 513 complete groups and needs pruning. Follow it with a fully padded window.
-    for past in (0, 15, 2047, 4094, 8188, 2048):
+    lengths = (0, 15, 2047, 4094, 8188, 2048)
+    if op.max_pages > 512:
+        lengths += (8191, 65536, 131071, 132092, 262140)
+    for past in lengths:
         c = qsa_inputs(past)
+        if past == 132092:
+            # Equal scores across all partitions except the new pooled key.
+            c[1].zero_()
         saved = [t.clone() for t in c]
         run = op.bind(w, d, c, x, out, buf)
         (ref, trace), selected = qref(x, w, d, saved)
@@ -440,10 +458,20 @@ def check_qsa(op, w, d, x, out, buf):
             mismatch[addr] = False
             assert not mismatch.any()
         assert max(ce) < 0.001 and not any(diff) and not any(shadow)
-        assert rel(out, ref) < 0.025
         ids = views(buf)["ids"].view(4, 9)
         print("different expert slots", (ids != trace["ids"]).sum().item())
-        if past in (15, 2047, 8188, 2048):
+        if past in (132092, 262140) and not torch.equal(ids, trace["ids"]):
+            # Tiny BF16 differences at the eighth expert can change a discrete
+            # route. Check both sides of that decision independently.
+            assert (ids != trace["ids"]).sum() == 1
+            assert errors["core"] < 0.005 and errors["logits"] < 0.01
+            logits = views(buf)["logits"].view(4, 257).float()
+            _, inj = mix(x, w)
+            ref, routed = finish(x, w, inj, trace["core"], {}, logits)
+            assert torch.equal(ids, routed["ids"])
+            print("same-route output error", rel(out, ref))
+        assert rel(out, ref) < 0.025
+        if past in (15, 2047, 8188, 2048, 65536, 131071, 132092):
             replay_check(run, out, c)
     # Negative physical slots must not mutate any cache. A padded query
     # has no attended positions and must not normalize an empty softmax.

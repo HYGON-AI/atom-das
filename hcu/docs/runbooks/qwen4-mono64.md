@@ -10,8 +10,10 @@ eight routed experts, the shared expert and both residual injections.
 This is an opt-in path for standalone ATOM, TP1 without EP, on a 64-CU
 gfx938 with wave64. Start with the checkpoint, tokenizer and pinned-memory
 requirements in the [W8A8 runbook](qwen4-w8a8.md). Use FP8 KV with 16-token
-pages, BF16 index and draft KV, a 16-entry ReplaySSM history, and at most
-8192 tokens. PLE, state cursor commits, the final mixer, vocabulary projection,
+pages, BF16 index and draft KV, and a 16-entry ReplaySSM history. The JIT
+path accepts up to 16,384 pages (262,144 positions including generated
+tokens). Prebuilt backends retain their 512-page limit for QSA. Wider
+tables fall back to the existing attention path. PLE, state cursor commits, the final mixer, vocabulary projection,
 draft model, prefill and sampling run outside the cooperative kernel.
 Keep the nine-route down projection loop rolled. Full unrolling on some
 clang-22 builds increases VGPR usage without changing CTA residency.
@@ -91,6 +93,29 @@ contribution to its successor. Once selected, a bad ABI, failed residency
 check or launch error raises an exception. Retrying after state writes could
 update a cache twice.
 
+### Long contexts
+
+For 65,536 or 131,072 input tokens followed by 1,024 output tokens, set
+`--max-model-len 135168` and use the four-request settings below. This
+leaves room for draft tokens. Check cache capacity separately before
+raising the context or concurrency limit. The 262,144-position boundary
+was tested with a single layer and synthetic history, not a full server.
+
+A table wider than 512 pages selects the long-context path even for a
+short prompt. Queries with at most 512 complete groups bypass ranking.
+Each group has four tokens. For longer histories the 16 blocks assigned
+to one query row partition the groups in stripes of 64. Each block sorts
+up to 2,048 scores in LDS and keeps the best 512 while processing up to
+1,536 more per pass. A discarded key has at least 512 better keys in its
+own partition, so it cannot win globally. Equal scores favor the smaller
+logical group ID, regardless of physical page order.
+
+The 64 blocks write 512 keys each into 256 KiB of global workspace.
+After a grid barrier, 16 blocks each merge four sorted lists. After the
+next barrier four blocks finish the row merges and expand the selected
+groups, appending any incomplete tail. Tile loops contain only block
+barriers. All blocks cross the same grid barriers, including padded rows.
+
 ### Multiple requests
 
 For four concurrent requests, use `--max-num-seqs 4`,
@@ -117,12 +142,11 @@ to the standalone check to test that backend.
 
 ```bash
 unset ATOM_HCU_QWEN4_MONO64
-P=hcu/adapter/atom_adapter/qwen4_mono64
 OBJ=$(mktemp -d)
 for kind in gdn qsa; do
   ROCR_VISIBLE_DEVICES="" FLYDSL_GPU_ARCH=gfx938 \
-    PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
-    python "$P/flydsl_layer.py" "$OBJ" "$kind"
+    PYTHONPATH="$PWD/hcu:$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+    python -m adapter.atom_adapter.qwen4_mono64.flydsl_layer "$OBJ" "$kind"
 done
 export ATOM_HCU_QWEN4_MONO64_LIB="flydsl:$OBJ"
 ```
@@ -148,7 +172,8 @@ through the layer workspace. Reuse LDS only after a block barrier.
 | Backend | Layer | Grid barriers | Static LDS (B) | Workspace (B) |
 |---|---|---:|---:|---:|
 | FlyDSL | GDN | 16 | 65,536 | 429,040 |
-| FlyDSL | QSA | 18 | 65,536 | 536,608 |
+| FlyDSL JIT | QSA | 18 or 19 with long ranking | 65,536 | 798,752 |
+| FlyDSL prebuilt | QSA | 18 | 65,536 | 536,608 |
 | HIP C++ | GDN | 19 | 32,864 | 429,040 |
 | HIP C++ | QSA | 20 | 54,464 | 536,608 |
 
@@ -164,10 +189,11 @@ any weight update, including in-place updates.
 | First quantization | Blocks 0–3 quantize rows. Blocks 4–7 run GDN BA or 4–43 run the QSA index projection from the same BF16 input. |
 | Main projection | All 64 blocks reuse four INT8 activation rows per wave. |
 | GDN | Two blocks split each V head. Convolution overlaps old-state replay. Both slices finish reading before the next stage overwrites history. Eight blocks normalize and gate the result. |
-| QSA | Five blocks update queries and KV, one pools keys. Above 512 complete groups, 64 blocks score groups. Four blocks select and expand indices. One block per row and query head gathers FP8 KV. |
+| QSA | Five blocks update queries and KV, one pools keys. Above 512 complete groups, 64 blocks score groups. For wide tables, 16 blocks merge candidates. Four blocks select and expand indices. One block per row and query head gathers FP8 KV. |
 | Output and second HC | All blocks merge projection slices and inject the residual. The second HC overlaps row quantization with router logits on blocks 4–20. |
 | Experts | Four blocks choose routes. 63 blocks process 36 gate/up routes. 36 blocks quantize intermediates. All 64 blocks reduce nine paths per row and inject the final residual. |
 
-For diagnostics, profile the standalone layer check. An earlier service run
-with online profiling failed during graph replay. The regular service path
-was validated without online profiling.
+For diagnostics, separate profiling from timed requests. On DTK 26.10
+enabling HIP tracing during cooperative graph replay can crash in
+`hipGraphLaunch`. Use a separate server with `--enforce-eager --cudagraph-mode NONE`
+to inspect the layer kernels. Eager timings include host dispatch costs.

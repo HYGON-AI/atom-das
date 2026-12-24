@@ -142,3 +142,34 @@ def test_no_module_load_during_capture(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="before graph capture"):
         flydsl_runtime.load(None, False, 99)
+
+
+@pytest.mark.parametrize(
+    "library,pages,eligible",
+    [
+        ("flydsl", 0, False),
+        ("flydsl", 8448, True),
+        ("flydsl", 16384, True),
+        ("flydsl", 16385, False),
+        ("flydsl:/prebuilt", 512, True),
+        ("flydsl:/prebuilt", 513, False),
+        ("libmono64.so", 513, False),
+    ],
+)
+def test_qsa_page_limit(library, pages, eligible):
+    from adapter.atom_adapter.qwen4_mono64 import dispatch
+
+    layer, ctx = Mock(), Mock()
+    a = layer.self_attn
+    a.kv_format, a.index_format = "fp8", "bf16"
+    a.k_cache.size.return_value = 16
+    a.indexer.index_n_heads, a.indexer.index_head_dim = 4, 128
+    a.indexer.token_topk, a.indexer.compress_ratio = 2048, 4
+    rope = a.rotary_emb
+    rope.rotary_dim, rope.mrope_section = 64, [11, 11, 10]
+    rope.is_neox_style = rope.mrope_interleaved = True
+    md = ctx.attn_metadata.qsa_metadata
+    md.block_tables = torch.empty(1, pages, dtype=torch.int32)
+    result = dispatch._qsa(layer, ctx, torch.arange(4), library)
+    assert (result is not None) == eligible
+    assert md.for_tokens.called == eligible
