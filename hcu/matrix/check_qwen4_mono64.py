@@ -533,6 +533,7 @@ def check_shared_routes(op, w, d, x, cache, buf):
     # then give every token exactly the same eight routed experts. Change
     # the inputs on graph replay to catch stale expert lists in either
     # direction, including a return to the highly overlapping case.
+    slots = cache[5].clone()
     cache[5].fill_(-1)
     out = torch.empty_like(x)
     ref = torch.empty_like(x)
@@ -556,6 +557,26 @@ def check_shared_routes(op, w, d, x, cache, buf):
         distinct = ids.unique().numel()
         assert distinct == 9 if shared else distinct > 9
         print("batch", x.size(0) // 4, "active experts", distinct, "graph match")
+
+    # Reuse the graph with live and padded slots interleaved. A whole
+    # head now belongs to one CTA, including both halves of its replay
+    # history. Exercise the transition from appending to flushing it.
+    x.copy_(original)
+    cache[5].copy_(slots.flip(0))
+    cache[5][1] = -1
+    for length in (8, 9, 12):
+        cache[7][1::2] = length
+        expected = [t.clone() for t in cache]
+        for i in range(slots.numel()):
+            req = slice(i, i + 1)
+            single = [*expected[:5], expected[5][req], expected[6][req], expected[7]]
+            sl = slice(i * 4, i * 4 + 4)
+            op.bind(w, d, single, x[sl], ref[sl], buf[:tile])()
+        graph.replay()
+        assert torch.equal(out, ref)
+        for got, want in zip(cache, expected):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        print("batch", slots.numel(), "mixed slots", length, "graph match")
 
 
 def check_batch(path, layer, draft):

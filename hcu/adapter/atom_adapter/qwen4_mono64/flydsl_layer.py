@@ -207,36 +207,44 @@ def hc_norm(a, h, norm):
 
 
 @trace
-def hc_down(a, down):
+def hc_down(a, down, panels):
+    # Reuse the entire 64 KiB input tile across three eight-column
+    # panels in batch mode. Finish all reads before staging partials.
     t, b, lane, s = a.t, a.b, a.lane, a.s
-    if b < 33:
+    if b < 33 // panels:
         part, j = t // 128, t % 128
         stream, row = lane // 4 % 4, lane // 16
-        col = b * 8 + j // 64 * 4 + lane % 4
         off = stream * 2048 + part * 256
         tile = stage_bf16(a, s.norm, 4)
-        acc = packed_mmac(
-            down + (fx.min(b * 2 + j // 64, I32(64)) * 8 + part) * 4096,
-            tile + (lane % 4) * 8192 + off,
-            lane,
-            256,
-        )
+        acc = [
+            packed_mmac(
+                down
+                + (fx.min((b * panels + q) * 2 + j // 64, I32(64)) * 8 + part) * 4096,
+                tile + (lane % 4) * 8192 + off,
+                lane,
+                256,
+            )
+            for q in range(panels)
+        ]
         fx.gpu.barrier()
-        a.lds[t] = acc[stream]
+        for q in fx.range_constexpr(panels):
+            a.lds[q * 1024 + t] = acc[q][stream]
         fx.gpu.barrier()
-        if part == 0:
-            z = F(0.0)
-            for i in fx.range_constexpr(8):
-                z = z + a.lds[j + i * 128]
-            z = z + exchange(z, 4)
-            z = z + exchange(z, 8)
-            if stream == 0:
-                if col < 256:
-                    v = bf(z) * 0.25
-                    s.low[row * 256 + col] = B(v * sig(v))
-                else:
-                    if col < 260:
-                        s.inj[row * 4 + col - 256] = B(z)
+        for q in fx.range_constexpr(panels):
+            col = (b * panels + q) * 8 + j // 64 * 4 + lane % 4
+            if part == 0:
+                z = F(0.0)
+                for i in fx.range_constexpr(8):
+                    z = z + a.lds[q * 1024 + j + i * 128]
+                z = z + exchange(z, 4)
+                z = z + exchange(z, 8)
+                if stream == 0:
+                    if col < 256:
+                        v = bf(z) * 0.25
+                        s.low[row * 256 + col] = B(v * sig(v))
+                    else:
+                        if col < 260:
+                            s.inj[row * 4 + col - 256] = B(z)
 
 
 def mmac_source(scratch, size, count, lane):
@@ -357,6 +365,26 @@ def project(a, w, scales, n):
                 s.proj[r * 12288 + c] = B(F(z) * s.xs[r] * scales[c])
 
 
+# The route table stays live below word 5120. A 16-byte pad shifts
+# adjacent tokens into different LDS banks.
+ACT_WORD = 5120
+assert ACT_WORD * 4 + 16 * 2064 <= 65536
+
+
+@trace
+def stage_int8(a, scratch, size, count):
+    act = fx.recast_iter(fx.Int8, a.lds + ACT_WORD)
+    for z in fx.range_constexpr(2):
+        token = a.t // 128 + z * 8
+        tn = fields(scratch + I64(fx.min(token // 4, count - 1)) * size)
+        idx = a.t % 128 * 16
+        (act + token * 2064 + idx).store(
+            (tn.xq + token % 4 * 2048 + idx).load(fx.Int8x16)
+        )
+    fx.gpu.barrier()
+    return act + a.lane % 16 * 2064
+
+
 @trace
 def batch_project(a, w, scales, n, scratch, size, count):
     # One wave per 16 channels. A is the raw INT8 [N, 2048] matrix,
@@ -364,14 +392,13 @@ def batch_project(a, w, scales, n, scratch, size, count):
     # from each request at the same position within the verify window.
     lane = a.lane
     waves = n // 1024
+    x = stage_int8(a, scratch, size, count)
     if a.t // 64 < waves:
         c = (a.b * waves + a.t // 64) * 16 + lane % 16
-        src = mmac_source(scratch, size, count, lane)
-        x = src.xq + lane % 4 * 2048
         acc = fx.full((4,), 0, I32)
         for i in fx.range_constexpr(32):
             off = lane // 16 * 16 + i * 64
-            u = (w + c * 2048 + off).load(fx.Int8x16).bitcast(I32)
+            u = weight_fragment(w, c, 2048, lane, i)
             v = (x + off).load(fx.Int8x16).bitcast(I32)
             acc = mmac_pair(u, v, acc)
         for i in fx.range_constexpr(4):
@@ -544,6 +571,7 @@ def prefix_count(flag, lane):
 ROUTES = 64
 PRESENT = ROUTES + 16 * 257
 EXPERTS = PRESENT + 256
+assert EXPERTS + 258 <= ACT_WORD
 
 
 @trace
@@ -587,6 +615,20 @@ def expert_table(a, scratch, size, count):
     fx.gpu.barrier()
 
 
+def weight_fragment(w, row, k, lane, step):
+    # Adjacent lanes load consecutive 16-byte pieces of a 64-byte row.
+    # MMAC needs lane%16 to select the row and lane//16 the K fragment.
+    src = row - lane % 16 + lane // 4
+    off = I64(src) * k + I64(lane % 4 * 16) + step * 64
+    vec = (w + off).load(fx.Int8x16).bitcast(I32)
+    idx = (lane % 16 * 4 + lane // 16) * 4
+    vals = [
+        I32(rocdl.ds_bpermute(I32.ir_type, idx.ir_value(), vec[i].ir_value()))
+        for i in range(4)
+    ]
+    return fx.Vector.from_elements(vals)
+
+
 def mmac_pair(u, v, acc):
     flag = arith.constant(ir.IntegerType.get_signless(1), 0)
     for j in (0, 2):
@@ -604,8 +646,7 @@ def grouped_up(a, gu, gs, scratch, size, count):
     # evaluates a 16-channel panel for all tokens using one weight panel.
     lane = a.lane
     lds = fx.recast_iter(I32, a.lds)
-    src = mmac_source(scratch, size, count, lane)
-    x = src.xq + lane % 4 * 2048
+    x = stage_int8(a, scratch, size, count)
     for task in fx.range(a.b, lds[EXPERTS + 257] * 2, 64, unroll=1):
         e = lds[EXPERTS + task // 2]
         c = task % 2 * 256 + a.t // 64 * 16 + lane % 16
@@ -615,8 +656,8 @@ def grouped_up(a, gu, gs, scratch, size, count):
         for i in fx.range_constexpr(32):
             off = lane // 16 * 16 + i * 64
             v = (x + off).load(fx.Int8x16).bitcast(I32)
-            w0 = (gu + row * 2048 + off).load(fx.Int8x16).bitcast(I32)
-            w1 = (gu + (row + 512) * 2048 + off).load(fx.Int8x16).bitcast(I32)
+            w0 = weight_fragment(gu, row, 2048, lane, i)
+            w1 = weight_fragment(gu, row + 512, 2048, lane, i)
             g = mmac_pair(w0, v, g)
             u = mmac_pair(w1, v, u)
         for i in fx.range_constexpr(4):
@@ -633,18 +674,27 @@ def grouped_up(a, gu, gs, scratch, size, count):
 def grouped_down(a, down, ds, scratch, size, count):
     lane = a.lane
     lds = fx.recast_iter(I32, a.lds)
-    src = mmac_source(scratch, size, count, lane)
     for task in fx.range(a.b, lds[EXPERTS + 257] * 8, 64, unroll=1):
         e = lds[EXPERTS + task // 8]
         c = task % 8 * 256 + a.t // 64 * 16 + lane % 16
         row = e * 2048 + c
-        slot = lds[ROUTES + lane % 16 * 257 + e]
-        x = src.mq + fx.max(slot, I32(0)) * 512
+        act = fx.recast_iter(fx.Int8, a.lds + ACT_WORD)
+        fx.gpu.barrier()
+        if a.t < 512:
+            token = a.t // 32
+            slot = lds[ROUTES + token * 257 + e]
+            tn = fields(scratch + I64(fx.min(token // 4, count - 1)) * size)
+            idx = a.t % 32 * 16
+            (act + token * 528 + idx).store(
+                (tn.mq + fx.max(slot, I32(0)) * 512 + idx).load(fx.Int8x16)
+            )
+        fx.gpu.barrier()
+        x = act + lane % 16 * 528
         acc = fx.full((4,), 0, I32)
         for i in fx.range_constexpr(8):
             off = lane // 16 * 16 + i * 64
             v = (x + off).load(fx.Int8x16).bitcast(I32)
-            w = (down + row * 512 + off).load(fx.Int8x16).bitcast(I32)
+            w = weight_fragment(down, row, 512, lane, i)
             acc = mmac_pair(w, v, acc)
         for i in fx.range_constexpr(4):
             r = lane // 16
@@ -676,9 +726,9 @@ def combine(a, out):
 
 
 @trace
-def convolve(a, conv, taps, slot, accepted):
-    if a.t < 128:
-        ch = a.b * 128 + a.t
+def convolve(a, conv, taps, slot, accepted, width):
+    if a.t < width:
+        ch = a.b * width + a.t
         hist = conv + I64(slot) * 49152 + ch
         v = [F(hist[(accepted - 1 + j) * 8192]) for j in range(3)]
         v.extend([F(a.s.proj[j * 12288 + ch]) for j in range(4)])
@@ -705,7 +755,7 @@ def replay_address(slots, accepted, pos, count):
 def batch_convolution(a, taps, conv, slots, accepted, pos, count):
     slot, n, valid, h = replay_address(slots, accepted, pos, count)
     if valid:
-        convolve(a, conv, taps, slot, n)
+        convolve(a, conv, taps, slot, n, 1024)
 
 
 @trace
@@ -730,54 +780,69 @@ def delta(
     if fx.const_expr(not parallel):
         grid()
     slot, n, valid, h = replay_address(slots, accepted, pos, count)
-    # The single-request grid can overlap convolution with replay.
-    # A striped grid runs convolution first: history and output heads
-    # can fall on different turns of the same physical CTA.
+    # Batch convolution uses a separate eight-CTA stage per request.
     if fx.const_expr(not parallel):
         if valid:
-            convolve(a, conv, taps, slot, n)
+            convolve(a, conv, taps, slot, n, 128)
 
-    # Two CTAs own disjoint 64-column slices of a V head. Four
-    # neighboring lanes read consecutive V columns. The sixteen lanes
-    # reducing the same column are separated by a stride of four.
-    head, v, p = b // 2, b % 2 * 64 + t // 64 * 4 + t % 4, lane // 4
+    # Each lane handles one column for B1 or two adjacent columns
+    # for B2-4. A batch CTA owns a whole head, so each request only
+    # needs 32 CTAs. Keep the same 16-lane reduction for each column.
+    cols = 2 if fx.const_expr(parallel) else 1
+    head = b // (2 // cols)
+    v = b % (2 // cols) * 64 + (t // 64 * 4 + t % 4) * cols
+    p = lane // 4
+    owner = (b % (2 // cols)) == 0
     sh = I64(slot) * 32 + I64(head)
     stptr = state + sh * 16384 + v
     keys = rk + sh * 2048
     values = ru + sh * 2048
     gates = rg + sh * 16
-    st = [stptr[(i * 16 + p) * 128] for i in range(8)]
+    st = [stptr[(i * 16 + p) * 128 + z] for z in range(cols) for i in range(8)]
     for i in fx.range_constexpr(2):
         j = t + i * 1024
         if j < h * 128:
             a.lds[1024 + j] = F(keys[j])
-    # LDS offsets are in FP32 elements. At h <= 12, 768 values fit
-    # in [3072,3840) and 12 replay decays in [4000,4012).
-    if t < h * 64:
-        a.lds[3072 + t] = F(values[t // 64 * 128 + b % 2 * 64 + t % 64])
+    # K uses [1024, 2560), V uses at most [3072, 4608). Replay
+    # decays and four gates, betas and step decays follow them.
+    if fx.const_expr(parallel):
+        for half in fx.range_constexpr(2):
+            vi = t + half * 1024
+            if vi < h * 128:
+                a.lds[3072 + vi] = F(values[vi])
+    else:
+        if t < h * 64:
+            a.lds[3072 + t] = F(values[t // 64 * 128 + b % 2 * 64 + t % 64])
     if t < h:
-        a.lds[4000 + t] = (gates[t] * 1.4426950408889634).exp2()
+        a.lds[5024 + t] = (gates[t] * 1.4426950408889634).exp2()
     # The whole CTA uses the same four (gate, beta, decay) triples.
     if t < 4:
         z = F(s.ba[t * 64 + 32 + head]) + F(bias[head])
         soft = (z > 20.0).select(z, fx.math.log1p((z * 1.4426950408889634).exp2()))
         g = -(F(alog[head]) * 1.4426950408889634).exp2() * soft
-        a.lds[4100 + t] = g
-        a.lds[4104 + t] = bf(sig(F(s.ba[t * 64 + head])))
-        a.lds[4108 + t] = (g * 1.4426950408889634).exp2()
+        a.lds[5124 + t] = g
+        a.lds[5128 + t] = bf(sig(F(s.ba[t * 64 + head])))
+        a.lds[5132 + t] = (g * 1.4426950408889634).exp2()
     fx.gpu.barrier()
     for j in fx.range(h):
-        decay = a.lds[4000 + j]
-        u = a.lds[3072 + j * 64 + v % 64]
-        st = [st[i] * decay + a.lds[1024 + j * 128 + i * 16 + p] * u for i in range(8)]
+        decay = a.lds[5024 + j]
+        us = [a.lds[3072 + j * 64 * cols + v % (64 * cols) + z] for z in range(cols)]
+        st = [
+            st[z * 8 + i] * decay + a.lds[1024 + j * 128 + i * 16 + p] * us[z]
+            for z in range(cols)
+            for i in range(8)
+        ]
     if h > 8:
-        for i in fx.range_constexpr(8):
-            stptr[(i * 16 + p) * 128] = st[i]
-    # All readers must finish replay before either slice overwrites K/g.
-    grid()
+        for z in fx.range_constexpr(cols):
+            for i in fx.range_constexpr(8):
+                stptr[(i * 16 + p) * 128 + z] = st[z * 8 + i]
+    if fx.const_expr(not parallel):
+        # Both single-request slices must finish reading K/g before
+        # the first slice overwrites them. Batch heads are CTA-local.
+        grid()
     if t < 256:
         for j in fx.range_constexpr(2):
-            c = t // 64 * 8192 + j * 2048 + b // 4 * 128 + lane
+            c = t // 64 * 8192 + j * 2048 + head // 2 * 128 + lane
             x, y = F(s.cv[c]), F(s.cv[c + 64])
             scale = fx.math.rsqrt(reduce_wave(x * x + y * y) + 1.0e-6)
             if fx.const_expr(j == 0):
@@ -785,31 +850,42 @@ def delta(
             off = j * 512 + t // 64 * 128 + lane
             a.lds[off] = x * scale
             a.lds[off + 64] = y * scale
-        a.lds[4112 + t] = F(s.cv[t // 64 * 8192 + 4096 + b * 64 + t % 64])
+        for z in fx.range_constexpr(cols):
+            vi = t + z * 256
+            a.lds[5136 + vi] = F(
+                s.cv[vi // (64 * cols) * 8192 + 4096 + b * 64 * cols + vi % (64 * cols)]
+            )
     fx.gpu.barrier()
     base = (h > 8).select(I32(0), h)
     if valid:
         for r in fx.range_constexpr(4):
-            gate = a.lds[4100 + r]
-            beta = a.lds[4104 + r]
-            decay = a.lds[4108 + r]
+            gate = a.lds[5124 + r]
+            beta = a.lds[5128 + r]
+            decay = a.lds[5132 + r]
             st = [q * decay for q in st]
-            sk = F(0.0)
-            for i in fx.range_constexpr(8):
-                sk = sk + st[i] * a.lds[512 + r * 128 + i * 16 + p]
-            u = beta * (a.lds[4112 + r * 64 + v % 64] - reduce_stride(sk, 4))
-            st = [st[i] + a.lds[512 + r * 128 + i * 16 + p] * u for i in range(8)]
-            val = F(0.0)
-            for i in fx.range_constexpr(8):
-                val = val + st[i] * a.lds[r * 128 + i * 16 + p]
-            val = reduce_stride(val, 4)
             j = base + r
-            if p == 0:
-                values[j * 128 + v] = B(u)
-                s.core[r * 4096 + head * 128 + v] = B(val)
-            if (b % 2 == 0) & (t < 128):
+            for z in fx.range_constexpr(cols):
+                sk = F(0.0)
+                for i in fx.range_constexpr(8):
+                    sk = sk + st[z * 8 + i] * a.lds[512 + r * 128 + i * 16 + p]
+                u = beta * (
+                    a.lds[5136 + r * 64 * cols + v % (64 * cols) + z]
+                    - reduce_stride(sk, 4)
+                )
+                for i in fx.range_constexpr(8):
+                    st[z * 8 + i] = (
+                        st[z * 8 + i] + a.lds[512 + r * 128 + i * 16 + p] * u
+                    )
+                val = F(0.0)
+                for i in fx.range_constexpr(8):
+                    val = val + st[z * 8 + i] * a.lds[r * 128 + i * 16 + p]
+                val = reduce_stride(val, 4)
+                if p == 0:
+                    values[j * 128 + v + z] = B(u)
+                    s.core[r * 4096 + head * 128 + v + z] = B(val)
+            if owner & (t < 128):
                 keys[j * 128 + t] = B(a.lds[512 + r * 128 + t])
-            if (b % 2 == 0) & (t == 0):
+            if owner & (t == 0):
                 gates[j] = gate
     if fx.const_expr(not parallel):
         grid()
@@ -1408,14 +1484,13 @@ def tasks(block, count, width, invoke, parallel):
     for task in fx.range(block, count * width, 64, unroll=1):
         if fx.const_expr(parallel and width == 64):
             turn = task // 64
-            # All CTAs make count turns. A pair of GDN CTAs always reads
-            # the same head on the same turn before either writes K/g.
+            # Rotate four groups of 16 CTAs across the QSA requests.
             request = turn + block // 16
             request = (request >= count).select(request - count, request)
             request = (request >= count).select(request - count, request)
             invoke(request, block)
         elif fx.const_expr(parallel):
-            # Interleave requests in every round, including the 33-block
+            # Interleave requests in every round, including the 11-block
             # HC down projection. Only B=2,3,4 reaches this specialization.
             local = (count == 4).select(
                 task // 4, (count == 3).select(task // 3, task // 2)
@@ -1468,7 +1543,8 @@ def layer_body(args, lds, t, b, qsa, batched, draft):
     def hc(h, norm, down_w, up_w, aux, name, n):
         stage(16, lambda a: hc_norm(a, h(a), ptr(norm)))
         grid()
-        stage(33, lambda a: hc_down(a, ptr(down_w)))
+        panels = 3 if parallel else 1
+        stage(33 // panels, lambda a: hc_down(a, ptr(down_w), panels))
         grid()
         if parallel:
             batch_hc_up(root, ptr(up_w), scratch, size, count)
@@ -1538,13 +1614,13 @@ def layer_body(args, lds, t, b, qsa, batched, draft):
                 )
 
             stage(
-                64,
+                8,
                 lambda a: batch_convolution(
                     a, ptr(state[1]), ptr(state[5]), *replay(a)
                 ),
             )
             grid()
-            stage(64, attention)
+            stage(32, attention)
             grid()
             stage(
                 8, lambda a: delta_norm(a, ptr(state[4]), replay_address(*replay(a))[2])

@@ -157,16 +157,33 @@ to different requests. In a stage with W tasks per request, task j is
 handled by physical block j modulo 64. The request is j modulo B and
 the local block is the integer quotient of j by B.
 
-Full-grid stages make B turns. On turn k, physical block b keeps its
-local work index b and advances to request
+HC down uses 11 blocks per request. Each loads one 64 KiB tile,
+computes three eight-column panels and reuses LDS for partial sums
+only after all waves finish reading the tile. The last panel masks
+columns above 259. Four requests use 44 blocks in one turn.
+
+GDN uses 8 blocks per request for convolution, 32 for replay, and 8
+for normalization. Each replay block owns a whole head. A lane updates
+two adjacent V columns with the original 16-lane reduction order. The
+block loads all its K and gate history before overwriting it. Requests
+with different history lengths can finish independently. The grid
+synchronizes between stages, outside the task loops. Four requests
+need two replay turns of 16 blocks per request. With three requests the
+second turn has 32 tasks. The idle blocks still join the grid barrier.
+
+QSA ranking and attention each make B turns. On turn k, physical block
+b keeps its local work index b and advances to request
 `(k + floor(b / 16)) mod B`. With four requests, each gets 16 blocks
 per turn. With three, the extra 16 blocks rotate between requests.
-Each pair of GDN blocks processing a head stays together through the
-replay barrier. Convolution finishes for the whole batch before replay.
-QSA cache writes, pooling, ranking, merging and selection each finish
-across the batch before their results are read. Only stages with an
-equal number of turns on all blocks can synchronize the grid inside a
-turn. The draft retains its original four-row schedule.
+Cache writes, pooling, ranking, merging and selection each finish across
+the batch before their results are read. The draft retains its original
+four-row schedule.
+
+INT8 projections stage activation rows with 16 bytes of padding after
+each row. Groups of four lanes load contiguous 64-byte weight fragments
+and permute them within the wave for MMAC. This keeps the row-major
+expert weights shared with prefill. The activation tile starts at byte
+20,480, above the route table, and ends at byte 53,504 (exclusive).
 
 The projection waves use all four MMAC accumulator slots for up to 16
 tokens. After routing, each block builds an identical compact list of
@@ -185,7 +202,9 @@ together. The standalone `--batch` check compares output and persistent
 state against independent single-request calls and exercises graph replay.
 
 For three and four requests, the GDN check also replays one graph with
-identical and then different expert choices. Benchmark both switches
+identical and then different expert choices. It also reverses live slots,
+pads one request and checks the output and state at replay history
+lengths 8, 9 and 12. Benchmark both switches
 separately. The weight reuse depends on how many distinct experts the
 batch selects. Measure acceptance and latency for your traffic.
 
@@ -233,10 +252,16 @@ HIP launch APIs even during capture. Every block reaches each grid barrier,
 including blocks with no work in a given stage. Exchange data across blocks
 through the layer workspace. Reuse LDS only after a block barrier.
 
+The workspace sizes below are per four-row tile. Batched target
+verification uses one tile per request. Barrier counts apply to a
+complete layer invocation.
+
 | Backend | Layer | Grid barriers | Static LDS (B) | Workspace (B) |
 |---|---|---:|---:|---:|
-| FlyDSL | GDN | 16 | 65,536 | 429,040 |
-| FlyDSL JIT | QSA | 18 or 19 with long ranking | 65,536 | 798,752 |
+| FlyDSL JIT B2–4 | GDN | 17 | 65,536 | 429,040 |
+| FlyDSL JIT B2–4 | QSA | 20 | 65,536 | 798,752 |
+| FlyDSL B1 | GDN | 16 | 65,536 | 429,040 |
+| FlyDSL JIT B1 | QSA | 18 or 19 with long ranking | 65,536 | 798,752 |
 | FlyDSL prebuilt | QSA | 18 | 65,536 | 536,608 |
 | HIP C++ | GDN | 19 | 32,864 | 429,040 |
 | HIP C++ | QSA | 20 | 54,464 | 536,608 |
@@ -247,7 +272,7 @@ fallback. Budget an additional 1.33 GiB across 40 layers. Each kernel
 instance belongs to one layer. Recreate the runtime and recapture after
 any weight update, including in-place updates.
 
-| FlyDSL stage | Blocks and dependencies |
+| FlyDSL stage | Single-request blocks and dependencies |
 |---|---|
 | HC | 16 blocks normalize row/stream pairs. Then 33 run the down projection and 32 run the up projection. |
 | First quantization | Blocks 0–3 quantize rows. Blocks 4–7 run GDN BA or 4–43 run the QSA index projection from the same BF16 input. |
