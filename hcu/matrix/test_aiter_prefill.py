@@ -124,3 +124,34 @@ def test_gdn_declines_before_writing_state(monkeypatch):
         with monkeypatch.context() as change:
             change.setattr(metadata, key, value)
             assert impl.forward(x, None, None, out, "") is marker
+
+
+@torch.inference_mode()
+def test_qwen4_moe_tiles_preserve_routes():
+    if ops._boltops() is None:
+        pytest.skip("requires the BoltOps per-channel W8A8 kernels")
+
+    torch.manual_seed(938)
+    with torch.device("cuda"):
+        w13 = torch.randint(-127, 128, (257, 1024, 2048), dtype=torch.int8)
+        w2 = torch.randint(-127, 128, (257, 2048, 512), dtype=torch.int8)
+        s13 = torch.rand(257, 1024, 1) * 0.0004
+        s2 = torch.rand(257, 2048, 1) * 0.0004
+        x = torch.randn(4096, 2048, dtype=torch.bfloat16)
+        ids = torch.rand(4096, 256).topk(9).indices.int()
+        ids[:, -1] = 256
+        weights = torch.rand(4096, 9)
+        weights[:, :8] /= weights[:, :8].sum(1, keepdim=True)
+
+    def run(rows):
+        return ops.moe_w8a8_prefill(
+            x[rows], w13, s13, w2, s2, ids[rows], weights[rows]
+        )
+
+    # Compare to the original 16x128x128 tile, including the last
+    # partial block, the shared expert and out-of-order token IDs.
+    for m in (8, 12, 16, 513, 1024, 1025, 2048, 2049, 3072, 4096):
+        selected = torch.linspace(m - 1, 0, 7, device="cuda").long()
+        actual = run(slice(m))
+        expected = run(selected)
+        assert torch.equal(actual[selected], expected)

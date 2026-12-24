@@ -461,6 +461,9 @@ def _boltops():
     return mod
 
 
+MAX_MOE_ROWS = 4096
+
+
 def moe_w8a8_prefill(x, w13, s13, w2, s2, ids, weights):
     """Run raw channel-scaled experts. The router must supply nine valid IDs.
 
@@ -468,7 +471,7 @@ def moe_w8a8_prefill(x, w13, s13, w2, s2, ids, weights):
     tiles local to this call, independent of the global JSON config cache.
     """
     m = x.size(0)
-    if not x.is_cuda or not (m == 3 or 5 <= m <= 512):
+    if not x.is_cuda or not (m == 3 or 5 <= m <= MAX_MOE_ROWS):
         return None
     for buf, shape, dtype in (
         (x, (m, 2048), torch.bfloat16),
@@ -491,13 +494,17 @@ def moe_w8a8_prefill(x, w13, s13, w2, s2, ids, weights):
         return None
 
     with torch.cuda.device(x.device):
-        # Small M leaves many experts with very few live rows. Match the
-        # sort granularity to both GEMMs to limit padded work.
-        bm = 16 if m <= 256 else 32
+        # Sorting and both GEMMs must agree on the padded expert tile.
+        # Keep sparse MTP3 routes small and widen tiles for long prompts.
+        if m <= 1024:
+            bm = 16 if m <= 256 else 32
+        else:
+            bm = 64 if m <= 2048 else 128
+        bn, bk = (64, 256) if m in (8, 12, 16) else (128, 128)
         cfg = dict(
             BLOCK_SIZE_M=bm,
-            BLOCK_SIZE_N=128,
-            BLOCK_SIZE_K=128,
+            BLOCK_SIZE_N=bn,
+            BLOCK_SIZE_K=bk,
             GROUP_SIZE_M=1,
             COMBINE_SCALE_LOAD=False,
             num_warps=4,

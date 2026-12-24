@@ -45,6 +45,10 @@ containers. See the [startup decision](docs/decisions/0002-compat-strategy.md).
 
 See the [Qwen4-35B W8A8 runbook](docs/runbooks/qwen4-w8a8.md) for the
 opt-in INT8 PLE and MTP deployment on a single gfx936 or gfx938 card.
+On gfx938, set `ATOM_HCU_QWEN4_MONO64=1` to fuse each target layer into
+one cooperative kernel for single-request MTP3 verification.
+[Mono64](docs/runbooks/qwen4-mono64.md) builds the FlyDSL kernels at
+startup and reuses cached artifacts on subsequent runs.
 
 For SGLang with both HCU and ATOM plugins on gfx938, use the dedicated
 [Qwen4 W8A8 SGLang launcher](docs/runbooks/sglang-qwen4.md).

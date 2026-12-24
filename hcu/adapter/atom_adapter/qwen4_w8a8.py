@@ -9,6 +9,13 @@ import os
 from adapter.atom_adapter import posthoc
 
 
+def _mono64_backend():
+    enabled = os.getenv("ATOM_HCU_QWEN4_MONO64")
+    if enabled is None:
+        return os.getenv("ATOM_HCU_QWEN4_MONO64_LIB")
+    return "flydsl" if enabled == "1" else None
+
+
 def _patch(module):
     import aiter
     from aiter.jit.utils.chip_info import get_gfx
@@ -86,6 +93,7 @@ def _patch(module):
             from .qwen4_prefill import install_gdn, install_qsa
 
             self.mlp.prefill_experts = prefill.moe_w8a8_prefill
+            self.mlp.max_moe_rows = vars(prefill).get("MAX_MOE_ROWS", 512)
             if layer_type == "linear_attention":
                 install_gdn(self.linear_attn.attn.impl, prefill)
             else:
@@ -95,6 +103,12 @@ def _patch(module):
 
     module.Qwen4ExpDecoderLayer.__init__ = init
     module.Qwen4ExpSparseMoeBlock = Experts
+    library = _mono64_backend()
+    mono64 = library and get_gfx() == "gfx938"
+    if mono64:
+        from .qwen4_mono64.dispatch import install_target
+
+        install_target(module.Qwen4ExpModel, library)
     cls = module.Qwen4ExpForConditionalGeneration
     if os.getenv("ATOM_HCU_QWEN4_FLYDSL_HEAD") == "1":
         from .qwen4_segments import install_head
@@ -113,6 +127,8 @@ def _patch(module):
     features = ["TP1 INT8 projections", "PLE", "stacked experts"]
     if segments:
         features.append("gfx938 FlyDSL segments")
+    if mono64:
+        features.append("Mono64 target verification")
     if prefill is not None:
         features.append("prefill for FP8 QSA, GDN and W8A8 MoE")
     if hc4:
