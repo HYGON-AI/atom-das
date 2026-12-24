@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FlyDSL code generation for a 64-CTA, four-row gfx938 layer."""
+"""FlyDSL code generation for a 64-CTA gfx938 decoder layer with four-row tiles."""
 
 import logging
 from time import perf_counter
@@ -15,10 +15,14 @@ from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.compiler.extern_link import ExternFunction
 
 if __package__:
-    from . import QSA_BYTES, SHORT_PAGES
+    from . import QSA_BYTES, SHORT_PAGES, CANDIDATE_KEYS
 else:
     # Also support the prebuilt backend's direct script invocation.
-    from hcu.adapter.atom_adapter.qwen4_mono64 import QSA_BYTES, SHORT_PAGES
+    from hcu.adapter.atom_adapter.qwen4_mono64 import (
+        QSA_BYTES,
+        SHORT_PAGES,
+        CANDIDATE_KEYS,
+    )
 
 I32, I64, F, B = fx.Int32, fx.Int64, fx.Float32, fx.BFloat16
 trace = ASTRewriter.transform
@@ -181,15 +185,19 @@ def quant(x, scale):
 
 
 @trace
-def hc(a, h, norm, down, up, w, dst, n):
-    t, b, lane, s = a.t, a.b, a.lane, a.s
+def hc_norm(a, h, norm):
+    t, b, s = a.t, a.b, a.s
     if b < 16:
         offset = b * 2048 + t
         x, y = F(h[offset]), F(h[offset + 1024])
         inv = fx.math.rsqrt(block_reduce(a, x * x + y * y, False) / 2048.0 + 1.0e-6)
         s.norm[offset] = B(x * inv * (F(norm[offset % 8192]) + 1.0))
         s.norm[offset + 1024] = B(y * inv * (F(norm[offset % 8192 + 1024]) + 1.0))
-    grid()
+
+
+@trace
+def hc_down(a, down):
+    t, b, lane, s = a.t, a.b, a.lane, a.s
     if b < 33:
         part, j = t // 128, t % 128
         stream, row = lane // 4 % 4, lane // 16
@@ -218,7 +226,11 @@ def hc(a, h, norm, down, up, w, dst, n):
                 else:
                     if col < 260:
                         s.inj[row * 4 + col - 256] = B(z)
-    grid()
+
+
+@trace
+def hc_up(a, up):
+    t, b, lane, s = a.t, a.b, a.lane, a.s
     if b < 32:
         shared = fx.recast_iter(B, a.lds)
         shared[t] = s.low[t]
@@ -231,7 +243,11 @@ def hc(a, h, norm, down, up, w, dst, n):
         m = m + exchange(m, 8)
         if lane % 16 < 4:
             s.mix[lane // 16 * 2048 + c] = B(m * 0.25)
-    grid()
+
+
+@trace
+def hc_quant(a, w, dst, n):
+    t, b, s = a.t, a.b, a.s
     if b < 4:
         i = b * 2048 + t
         x, y = F(s.mix[i]), F(s.mix[i + 1024])
@@ -243,7 +259,6 @@ def hc(a, h, norm, down, up, w, dst, n):
         s.xq[i + 1024] = quant(y, sc)
     # CTA 4 onward consumes the same BF16 mix independently.
     rows(a, s.mix, w, dst, n, 2048)
-    grid()
 
 
 @trace
@@ -374,10 +389,8 @@ def route(a):
 
 
 @trace
-def experts(a, gu, gs, down, ds, out):
-    b, t, lane, s = a.b, a.t, a.lane, a.s
-    route(a)
-    grid()
+def expert_up(a, gu, gs):
+    b, lane, s = a.b, a.lane, a.s
     if b < 63:
         j = a.wave // 28
         r = j // 9
@@ -393,7 +406,11 @@ def experts(a, gu, gs, down, ds, out):
             )
             if lane == 0:
                 s.mid[j * 512 + c] = B(g * sig(g) * u)
-    grid()
+
+
+@trace
+def expert_quant(a):
+    b, t, s = a.b, a.t, a.s
     if b < 36:
         i = b * 512 + t % 512
         x = F(s.mid[i])
@@ -403,7 +420,11 @@ def experts(a, gu, gs, down, ds, out):
             s.ms[b] = sc
         if t < 512:
             s.mq[i] = quant(x, sc)
-    grid()
+
+
+@trace
+def expert_down(a, down, ds, out):
+    lane, s = a.lane, a.s
     ys = [F(0.0) for _ in range(2)]
     first = a.wave * 8 + lane // 16
     # Keep two adjacent output groups live across the same nine routes.
@@ -541,7 +562,7 @@ def delta(
     grid()
 
 
-def qargs(p):
+def qargs(p, tile, active, stride, draft):
     return SimpleNamespace(
         qn=ptr(p[1]),
         kn=ptr(p[2]),
@@ -552,15 +573,17 @@ def qargs(p):
         raw=ptr(p[7]),
         compressed=ptr(p[8]),
         axes=p[9],
-        k=ptr(p[10], fx.Int8),
-        v=ptr(p[11], fx.Int8),
+        active=active,
+        stride=stride,
+        k=ptr(p[10], B if draft else fx.Int8),
+        v=ptr(p[11], B if draft else fx.Int8),
         ks=ptr(p[12], F),
         vs=ptr(p[13], F),
-        table=ptr(p[14], I32),
-        slots=ptr(p[15], I64),
-        cslots=ptr(p[16], I64),
-        logical=ptr(p[17], I64),
-        pos=p[18],
+        table=ptr(p[14], I32) + tile * I32(p[20]),
+        slots=ptr(p[15], I64) + tile * 4,
+        cslots=ptr(p[16], I64) + tile * 4,
+        logical=ptr(p[17], I64) + tile * 4,
+        pos=p[18] + I64(tile) * 4 * p[23] * (p[24] + 1) * 4,
         pages=I32(p[19]),
         width=I32(p[20]),
         positions=p[21],
@@ -571,8 +594,24 @@ def qargs(p):
     )
 
 
+def is_draft(d):
+    return d.k.type.element_type == B.ir_type
+
+
+def entry(d, data, r):
+    if is_draft(d):
+        r = I32(r)
+        return (r < d.active).select(data[fx.min(r, d.active - 1)], I64(-1))
+    return data[r]
+
+
+def active_row(d, row):
+    return fx.min(row, d.active - 1) if is_draft(d) else row
+
+
 @trace
 def position(d, row, axis):
+    row = active_row(d, row)
     i = I64(axis) * d.axis_stride + I64(row) * d.token_stride
     result = I64(0)
     if d.pos64 != 0:
@@ -633,6 +672,16 @@ def store8(buf, scale, row, lane, x):
         buf[row * 256 + i * 64 + lane] = encode(x[i] * (F(448.0) / peak))
 
 
+def store_kv(d, row, lane, k, v):
+    if is_draft(d):
+        for i in range(4):
+            d.k[row * 256 + i * 64 + lane] = B(k[i])
+            d.v[row * 256 + i * 64 + lane] = B(v[i])
+    else:
+        store8(d.k, d.ks, row, lane, k)
+        store8(d.v, d.vs, row, lane, v)
+
+
 @trace
 def update(a, d):
     s, lane, w = a.s, a.lane, a.wave
@@ -646,16 +695,15 @@ def update(a, d):
             for i in fx.range_constexpr(4):
                 s.proj[offset + i * 64 + lane] = B(q[i])
         else:
-            slot = d.slots[r]
+            slot = entry(d, d.slots, r)
             if (slot >= 0) & (slot < I64(d.pages) * 16):
                 k = rotate(d, lane, x, d.kn, p, 4)
                 v = [F(s.proj[offset + 512 + i * 64 + lane]) for i in range(4)]
                 row = I32(slot) * 2 + h - 16
-                store8(d.k, d.ks, row, lane, k)
-                store8(d.v, d.vs, row, lane, v)
+                store_kv(d, row, lane, k, v)
     if w < 16:
         r, h = w // 4, w % 4
-        j = d.slots[r]
+        j = entry(d, d.slots, r)
         if (h == 0) & (j >= 0) & (j < I64(d.pages) * 16):
             for i in fx.range_constexpr(2):
                 d.raw[j * 128 + i * 64 + lane] = s.index[r * 640 + 512 + i * 64 + lane]
@@ -671,7 +719,7 @@ def update(a, d):
 def pool(a, d):
     w, lane = a.wave, a.lane
     if w < 4:
-        j = d.cslots[w]
+        j = entry(d, d.cslots, w)
         if (j >= 0) & (j < I64(d.pages) * 4):
             x = []
             for i in fx.range_constexpr(2):
@@ -679,7 +727,7 @@ def pool(a, d):
                 for t in fx.range_constexpr(4):
                     y = y + F(d.raw[(j * 4 + t) * 128 + i * 64 + lane])
                 x.append(bf(y * 0.25))
-            p = d.logical[w] - 3
+            p = entry(d, d.logical, w) - 3
             if d.axes != 0:
                 p = ptr(d.axes, I64)[j * 12 + lane % 32 % 3]
             out = rotate(d, lane, x, d.ikn, p, 2)
@@ -688,14 +736,16 @@ def pool(a, d):
 
 
 def length(d, r):
-    p = d.logical[r]
-    return ((d.slots[r] >= 0) & (p >= 0) & (p < d.width * 16)).select(
+    p = entry(d, d.logical, r)
+    return ((entry(d, d.slots, r) >= 0) & (p >= 0) & (p < d.width * 16)).select(
         I32(p) + 1, I32(0)
     )
 
 
-def physical(d, t):
-    page = d.table[fx.min(d.width - 1, fx.max(t, I32(0)) // 16)]
+def physical(d, r, t):
+    page = d.table[
+        active_row(d, r) * d.stride + fx.min(d.width - 1, fx.max(t, I32(0)) // 16)
+    ]
     return ((t >= 0) & (t < d.width * 16) & (page >= 0) & (page < d.pages)).select(
         page * 16 + t % 16, I32(-1)
     )
@@ -705,7 +755,7 @@ def physical(d, t):
 def score_key(d, s, lane, r, n, col):
     # 17 low bits hold a reversed 1-based ID for up to 65536 groups.
     # Valid zero scores sort ahead of padding, with lower IDs first.
-    slot = physical(d, col * 4)
+    slot = physical(d, r, col * 4)
     key = I64(0)
     if (col < n) & (slot >= 0):
         k = [F(d.compressed[(slot // 4) * 128 + i * 16 + lane % 16]) for i in range(8)]
@@ -858,6 +908,32 @@ def select_rows(a, d):
                 s.selected[r * 2051 + col] = (tok < n).select(tok, I32(-1))
 
 
+def read_key(d, offset):
+    if is_draft(d):
+        return [(d.k + offset + j * 8).load(fx.BFloat16x8) for j in range(2)]
+    return (d.k + offset).load(fx.Int8x16)
+
+
+def key_values(d, data):
+    if is_draft(d):
+        return [F(data[i // 8][i % 8]) for i in range(16)]
+    return unpack_fp8(data, 16)
+
+
+def read_value(d, offset):
+    return (d.v + offset).load(fx.BFloat16x8 if is_draft(d) else fx.Int8x8)
+
+
+def value_values(d, data):
+    if is_draft(d):
+        return [F(data[i]) for i in range(8)]
+    return unpack_fp8(data, 8)
+
+
+def kv_scale(d, scale, index):
+    return F(1.0) if is_draft(d) else scale[index]
+
+
 @trace
 def attend(a, d):
     r, h, lane, t, s = a.b // 16, a.b % 16, a.lane, a.t, a.s
@@ -869,7 +945,7 @@ def attend(a, d):
     red = a.lds + 4104
     partial = a.lds + 4120
     for j in fx.range(t, count, 1024):
-        slot = physical(d, s.selected[r * 2051 + j])
+        slot = physical(d, r, s.selected[r * 2051 + j])
         rows_local[j] = (slot >= 0).select(slot * 2 + h // 8, I32(-1))
     fx.gpu.barrier()
     q = [
@@ -884,12 +960,10 @@ def attend(a, d):
     for off in fx.range(t // 16, stop, 256):
         rows = [rows_local[off + j * 64] for j in range(4)]
         addr = [fx.max(row, I32(0)) for row in rows]
-        parts = [
-            (d.k + addr[j] * 256 + lane % 16 * 16).load(fx.Int8x16) for j in range(4)
-        ]
-        scales = [d.ks[addr[j]] for j in range(4)]
+        parts = [read_key(d, addr[j] * 256 + lane % 16 * 16) for j in range(4)]
+        scales = [kv_scale(d, d.ks, addr[j]) for j in range(4)]
         for j in fx.range_constexpr(4):
-            kv = unpack_fp8(parts[j], 16)
+            kv = key_values(d, parts[j])
             y = F(0.0)
             for i in fx.range_constexpr(16):
                 y = fx.math.fma(q[i], kv[i], y)
@@ -901,12 +975,12 @@ def attend(a, d):
         row = rows_local[j]
         z = F(-1.0e30)
         if row >= 0:
-            k = (d.k + row * 256 + lane % 16 * 16).load(fx.Int8x16)
-            kv = unpack_fp8(k, 16)
+            k = read_key(d, row * 256 + lane % 16 * 16)
+            kv = key_values(d, k)
             y = F(0.0)
             for i in fx.range_constexpr(16):
                 y = fx.math.fma(q[i], kv[i], y)
-            z = reduce_wave(y, 16) * d.ks[row]
+            z = reduce_wave(y, 16) * kv_scale(d, d.ks, row)
         peak = fx.max(peak, z)
         if lane % 16 == 0:
             score[j] = z
@@ -921,7 +995,7 @@ def attend(a, d):
         row = rows_local[j]
         e = (row >= 0).select(((score[j] - peak) * 1.4426950408889634).exp2(), F(0.0))
         denom = denom + e
-        score[j] = (row >= 0).select(e * d.vs[fx.max(row, I32(0))], F(0.0))
+        score[j] = (row >= 0).select(e * kv_scale(d, d.vs, fx.max(row, I32(0))), F(0.0))
     denom = reduce_wave(denom)
     if lane == 0:
         red[t // 64] = denom
@@ -934,21 +1008,18 @@ def attend(a, d):
     limit = count // 256 * 256
     for off in fx.range(t // 32, limit, 256):
         slots = [rows_local[off + m * 32] for m in range(8)]
-        vs = [
-            (d.v + fx.max(I32(0), slots[m]) * 256 + col).load(fx.Int8x8)
-            for m in range(8)
-        ]
+        vs = [read_value(d, fx.max(I32(0), slots[m]) * 256 + col) for m in range(8)]
         probs = [score[off + m * 32] for m in range(8)]
         for m in fx.range_constexpr(8):
-            vv = unpack_fp8(vs[m], 8)
+            vv = value_values(d, vs[m])
             v = [
                 v[i] + (slots[m] >= 0).select(vv[i], F(0.0)) * probs[m]
                 for i in range(8)
             ]
     for j in fx.range(limit + t // 32, count, 32):
         row = rows_local[j]
-        vals = (d.v + fx.max(I32(0), row) * 256 + col).load(fx.Int8x8)
-        vv = unpack_fp8(vals, 8)
+        vals = read_value(d, fx.max(I32(0), row) * 256 + col)
+        vv = value_values(d, vals)
         w = score[j]
         v = [v[i] + (row >= 0).select(vv[i], F(0.0)) * w for i in range(8)]
     for i in fx.range_constexpr(8):
@@ -990,7 +1061,158 @@ def sparse(a, d):
     grid()
 
 
-def generate(qsa):
+@trace
+def copy_rows(a, src, dst, active, pad):
+    row = a.b // 16
+    i = a.b % 16 * 512 + a.t
+    if a.t < 512:
+        if fx.const_expr(pad):
+            dst[row * 8192 + i] = src[fx.min(row, active - 1) * 8192 + i]
+        else:
+            if row < active:
+                dst[row * 8192 + i] = src[row * 8192 + i]
+
+
+@trace
+def draft_projection(a, w, scales, residual):
+    # The draft output matrix uses W8A8 with one scale per channel.
+    b, t, s = a.b, a.t, a.s
+    if b < 4:
+        peak = F(0.0)
+        for j in fx.range_constexpr(4):
+            peak = fx.max(peak, fx.math.absf(F(s.core[b * 4096 + j * 1024 + t])))
+        peak = block_reduce(a, peak, True)
+        scale = (peak > 0.0).select(peak / 127.0, F(1.0))
+        if t == 0:
+            s.xs[b] = scale
+        for j in fx.range_constexpr(4):
+            off = b * 4096 + j * 1024 + t
+            s.mq[off] = quant(F(s.core[off]), scale)
+    grid()
+    for j in fx.range(8, unroll=1):
+        i = a.wave + j * 1024
+        c, r = i % 2048, i // 2048
+        y = dot(s.mq + r * 4096, w + c * 4096, a.lane, 4096)
+        if a.lane == 0:
+            inject(a, residual, s.h1, i, F(y) * scales[c] * s.xs[r])
+    grid()
+
+
+@trace
+def tasks(block, count, width, invoke):
+    # Every wave of a CTA receives the same task. Only 64-wide stages
+    # may contain grid barriers: all CTAs then take exactly count turns.
+    for task in fx.range(block, count * width, 64, unroll=1):
+        invoke(task // width, task % width)
+        fx.gpu.barrier()
+
+
+def layer_body(args, lds, t, b, qsa, batched, draft):
+    norm0, down0, up0, projection, pscale, p0, x, scratch = args[:8]
+    norm1, down1, up1, output, router, gu, gs, down, ds, out = args[8:18]
+    state = [p0, *args[18:]]
+    rows_total = I32(args[43]) if batched else I32(4)
+    stride = I32(args[44]) if batched else I32(0)
+    active = fx.min(rows_total, I32(4))
+    # Each request owns one global scratch tile. Later draft steps share a
+    # single tile with one active row per request and independent page tables.
+    size = QSA_BYTES + 8 * CANDIDATE_KEYS if qsa else 429040
+
+    def stage(width, fn):
+        def invoke(tile, block):
+            a = SimpleNamespace(
+                t=t,
+                b=block,
+                lane=t % 64,
+                wave=block * 16 + t // 64,
+                lds=lds,
+                s=fields(scratch + I64(tile) * size),
+                tile=tile,
+            )
+            fn(a)
+
+        if batched:
+            tasks(b, (rows_total + 3) // 4, width, invoke)
+        else:
+            invoke(I32(0), b)
+
+    def source(a):
+        return a.s.cv if draft else ptr(x) + a.tile * 32768
+
+    def dest(a):
+        return a.s.cv if draft else ptr(out) + a.tile * 32768
+
+    def hc(h, norm, down_w, up_w, aux, name, n):
+        stage(16, lambda a: hc_norm(a, h(a), ptr(norm)))
+        grid()
+        stage(33, lambda a: hc_down(a, ptr(down_w)))
+        grid()
+        stage(32, lambda a: hc_up(a, ptr(up_w)))
+        grid()
+        stage(
+            4 + (n + 15) // 16, lambda a: hc_quant(a, ptr(aux), getattr(a.s, name), n)
+        )
+        grid()
+
+    def attention(a):
+        tile = a.tile
+        if qsa:
+            sparse(a, qargs(state, tile, active, stride, draft))
+            return
+        delta(
+            a,
+            ptr(state[1]),
+            ptr(state[2]),
+            ptr(state[3]),
+            ptr(state[4]),
+            ptr(state[5]),
+            ptr(state[6], F),
+            ptr(state[7]),
+            ptr(state[8]),
+            ptr(state[9], F),
+            ptr(state[10], I32) + tile,
+            ptr(state[11], I32) + tile,
+            ptr(state[12], I32),
+            state[13],
+        )
+
+    if draft:
+        stage(64, lambda a: copy_rows(a, ptr(x) + a.tile * 32768, a.s.cv, active, True))
+        grid()
+    hc(source, norm0, down0, up0, p0, "index" if qsa else "ba", 640 if qsa else 64)
+    stage(
+        64,
+        lambda a: project(
+            a, ptr(projection, fx.Int8), ptr(pscale, F), 9216 if qsa else 12288
+        ),
+    )
+    stage(64, attention)
+    if draft:
+        stage(
+            64,
+            lambda a: draft_projection(
+                a, ptr(output, fx.Int8), ptr(state[12], F), source(a)
+            ),
+        )
+    else:
+        stage(64, lambda a: output_projection(a, ptr(output), source(a)))
+    hc(lambda a: a.s.h1, norm1, down1, up1, router, "logits", 257)
+    stage(4, route)
+    grid()
+    stage(63, lambda a: expert_up(a, ptr(gu, fx.Int8), ptr(gs, F)))
+    grid()
+    stage(36, expert_quant)
+    grid()
+    stage(64, lambda a: expert_down(a, ptr(down, fx.Int8), ptr(ds, F), dest(a)))
+    if draft:
+        grid()
+        stage(
+            64,
+            lambda a: copy_rows(a, dest(a), ptr(out) + a.tile * 32768, active, False),
+        )
+
+
+def generate(qsa, batched=False, draft=False):
     """Trace a specialization and return its cached or freshly built ELF."""
     from atom.mono.runtime.code_objects import launcher_code_objects
 
@@ -1000,63 +1222,23 @@ def generate(qsa):
     lds_size = 16384
     name = "mono64_qsa_packed" if qsa else "mono64_gdn_packed"
 
+    if draft:
+        name = "mono64_draft_packed"
+    elif batched:
+        name = name.replace("_packed", "_batch_packed")
+    argc = 45 if batched else 43
+
     @fc.kernel(name=name, known_block_size=[1024, 1, 1])
     def layer(args):
-        # Arguments match the compact, grouped layout in flydsl_runtime.bind.
-        norm0, down0, up0, projection, pscale, p0, x, scratch = args[:8]
-        norm1, down1, up1, output, router, gu, gs, down, ds, out = args[8:18]
-        state = [p0, *args[18:]]
         t, b = fx.thread_idx.x, fx.block_idx.x
         lds = fx.SharedAllocator().allocate(fx.Array[F, lds_size, 16]).peek().ptr
-        s = fields(scratch)
-        a = SimpleNamespace(t=t, b=b, lane=t % 64, wave=b * 16 + t // 64, lds=lds, s=s)
-        hc(
-            a,
-            ptr(x),
-            ptr(norm0),
-            ptr(down0),
-            ptr(up0),
-            ptr(p0),
-            s.index if qsa else s.ba,
-            640 if qsa else 64,
-        )
-        if fx.const_expr(qsa):
-            project(a, ptr(projection, fx.Int8), ptr(pscale, F), 9216)
-            sparse(a, qargs(state))
-        else:
-            project(a, ptr(projection, fx.Int8), ptr(pscale, F), 12288)
-            delta(
-                a,
-                ptr(state[1]),
-                ptr(state[2]),
-                ptr(state[3]),
-                ptr(state[4]),
-                ptr(state[5]),
-                ptr(state[6], F),
-                ptr(state[7]),
-                ptr(state[8]),
-                ptr(state[9], F),
-                ptr(state[10], I32),
-                ptr(state[11], I32),
-                ptr(state[12], I32),
-                state[13],
-            )
-        output_projection(a, ptr(output), ptr(x))
-        hc(a, s.h1, ptr(norm1), ptr(down1), ptr(up1), ptr(router), s.logits, 257)
-        experts(
-            a,
-            ptr(gu, fx.Int8),
-            ptr(gs, F),
-            ptr(down, fx.Int8),
-            ptr(ds, F),
-            ptr(out),
-        )
+        layer_body(args, lds, t, b, qsa, batched, draft)
 
-    # Trace only. Each of the 43 arguments must lower to one 64-bit
+    # Trace only. Each argument must lower to one 64-bit
     # kernarg. The host binds actual values at cooperative launch time.
     @fc.jit
     def trace_layer(word: fx.Int64, stream: fx.Stream = fx.Stream(None)):
-        layer([word] * 43).launch(grid=(64, 1, 1), block=(1024, 1, 1), stream=stream)
+        layer([word] * argc).launch(grid=(64, 1, 1), block=(1024, 1, 1), stream=stream)
 
     fc.compile(trace_layer, 0, compile_only=True)
     elf = launcher_code_objects(trace_layer)

@@ -1,9 +1,9 @@
-# Qwen4 W8A8 target verification on gfx938
+# Qwen4 W8A8 verification and MTP draft on gfx938
 
-Mono64 runs one cooperative kernel per target decoder layer for
+Mono64 runs one cooperative kernel per enabled decoder layer for
 Qwen4-35B-A3B W8A8. One request contributes four rows, one anchor and three
 MTP proposals. Each layer consumes and returns four BF16 residual streams
-per row, stored as a contiguous `[4, 8192]` tensor. GDN and QSA have separate
+per row, stored as a contiguous `[rows, 8192]` tensor. GDN and QSA have separate
 kernels. Both include the two hyper-connections (HC), attention, routing,
 eight routed experts, the shared expert and both residual injections.
 
@@ -14,22 +14,30 @@ pages, BF16 index and draft KV, and a 16-entry ReplaySSM history. The JIT
 path accepts up to 16,384 pages (262,144 positions including generated
 tokens). Prebuilt backends retain their 512-page limit for QSA. Wider
 tables fall back to the existing attention path. PLE, state cursor commits, the final mixer, vocabulary projection,
-draft model, prefill and sampling run outside the cooperative kernel.
+draft input projections, prefill and sampling run outside the cooperative kernel.
 Keep the nine-route down projection loop rolled. Full unrolling on some
 clang-22 builds increases VGPR usage without changing CTA residency.
 
 ## Enable FlyDSL JIT
 
 From the repository root, set `VIEW` to the model view and `CARD` to an
-idle physical device. On an existing W8A8 deployment, the only additional
-switch is `ATOM_HCU_QWEN4_MONO64=1`. No separate build step is required.
+idle physical device. On an existing W8A8 deployment, the switch for single-request
+target verification is `ATOM_HCU_QWEN4_MONO64=1`. No separate build step is required.
 
 ```bash
 export ROCR_VISIBLE_DEVICES="${CARD:?select an idle gfx938}"
 export ATOM_HCU_QWEN4_MONO64=1
 ```
 
-During target initialization the worker traces GDN and QSA before graph
+Two independent opt-ins extend the JIT path. Both require the switch
+above. Leave them unset to retain the original serving behavior.
+
+| Additional variable | Effect |
+|---|---|
+| `ATOM_HCU_QWEN4_MONO64_BATCH=1` | Target verification at batch sizes 2, 3 and 4 |
+| `ATOM_HCU_QWEN4_MONO64_DRAFT=1` | MTP decoder layer at batch sizes 1 through 4 |
+
+The worker traces the enabled GDN, QSA and draft variants before graph
 capture. FlyDSL compiles missing artifacts and reuses its disk cache
 across restarts. With DTK 26.10 and FlyDSL `0.5.4+hcu.53a25b68`, the default
 cache is under `~/.flydsl/cache`. Set `FLYDSL_RUNTIME_CACHE_DIR` before
@@ -50,6 +58,8 @@ for layer in 0 3; do
   PYTHONPATH="$PWD/hcu:$PWD${PYTHONPATH:+:$PYTHONPATH}" \
     python hcu/matrix/check_qwen4_mono64.py "${VIEW:?}" --layer "$layer"
 done
+PYTHONPATH="$PWD/hcu:$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+  python hcu/matrix/check_qwen4_mono64.py "${VIEW:?}" --batch
 ```
 
 The [layer check](../../matrix/check_qwen4_mono64.py) loads real weights and
@@ -62,20 +72,22 @@ requests before drawing conclusions about accuracy or latency.
 
 ## Serve and verify dispatch
 
-Keep the Mono64 switch set. Enable the existing segments for the draft
-and for batches outside the Mono64 path.
+Keep the Mono64 switch set. This example enables all decoder variants
+and keeps the segments available for fallback. The two additional
+switches can be changed independently between service launches.
 
 ```bash
 export ATOM_ROOT="$PWD" ATOM_LOADER_NUM_THREADS=4
+export ATOM_HCU_QWEN4_MONO64_BATCH=1 ATOM_HCU_QWEN4_MONO64_DRAFT=1
 export ATOM_HCU_QWEN4_W8A8=1 ATOM_HCU_QWEN4_HC4=1
 export ATOM_HCU_QWEN4_SEGMENTS=1 ATOM_HCU_QWEN4_FLYDSL_QSA=1
 export ATOM_HCU_QWEN4_MOE4=1 ATOM_QSA_DRAFT_KV_BF16=1
 bash hcu/scripts/serve.sh --model "$VIEW" --served-model-name qwen4-35b-a3b \
   --tensor-parallel-size 1 --kv_cache_dtype fp8 --index_cache_dtype bf16 \
-  --level 0 --cudagraph-mode FULL --cudagraph-capture-sizes '[1]' \
+  --level 0 --cudagraph-mode FULL --cudagraph-capture-sizes '[1,2,3,4]' \
   --method mtp --num-speculative-tokens 3 --max-model-len 8192 \
-  --max-num-batched-tokens 512 --max-num-seqs 1 --gpu-memory-utilization 0.65 \
-  --host 127.0.0.1 --port 19487 --server-port 19487
+  --max-num-batched-tokens 4096 --max-num-seqs 4 --gpu-memory-utilization 0.85 \
+  --no-enable_prefix_caching --host 127.0.0.1 --port 19487 --server-port 19487
 ```
 
 Check the worker logs for `Mono64 GDN layer` and `Mono64 QSA layer`
@@ -118,12 +130,43 @@ barriers. All blocks cross the same grid barriers, including padded rows.
 
 ### Multiple requests
 
-For four concurrent requests, use `--max-num-seqs 4`,
-`--cudagraph-capture-sizes '[1,2,3,4]'` and
-`--max-num-batched-tokens 4096`. The 96 GB validation setup used
-`--gpu-memory-utilization 0.85` and `--no-enable_prefix_caching`.
-MTP3 verification at batch sizes 2, 3 and 4 uses the existing batched
-layers with 8, 12 and 16 rows. A single remaining request can run Mono64.
+A batch of B requests uses one cooperative launch per decoder layer per
+pass. The target and draft step zero each use B tiles of four rows. Later
+draft steps use a single tile of B rows. The page table row count
+distinguishes four requests with one row each from one request with four
+rows. Inactive rows stay in scratch, have no valid slots and cannot update
+the KV cache or write past the output.
+
+| Pass | B=1 | B=2 | B=3 | B=4 | KV / output projection |
+|---|---:|---:|---:|---:|---|
+| Target verification | 4 | 8 | 12 | 16 | FP8 for QSA / BF16 |
+| Draft step zero | 4 | 8 | 12 | 16 | BF16 / W8A8 |
+| Draft steps one and two | 1 | 2 | 3 | 4 | BF16 / W8A8 |
+
+Look for `Mono64 Draft layer` with the corresponding `batch` and `rows`
+values. Step zero computes all rows. The caller selects the accepted row,
+runs the final mixer and projects the vocabulary. Each subsequent
+proposal needs a new decoder call. Prefill and unsupported layouts retain
+their original path.
+
+For a stage requiring W blocks per tile, physical block b handles tasks
+b, b + 64, ... below W times the tile count. Integer division by W selects
+the tile, and the remainder selects its local block. This lets four
+requests fill all 64 blocks during HC normalization (16 per tile).
+Stages with grid barriers use W = 64 so every block takes the same number
+of iterations. Other stages synchronize the grid only after the task loop.
+The grid always has 64 blocks of 1,024 threads with 64 KiB LDS per block.
+
+Target weights are packed once and shared by both verification variants.
+Scratch is global memory per tile (429,040 bytes for GDN and 798,752 for
+JIT QSA or draft). Each GDN tile reads its own slot and accepted count.
+The QSA variants advance the page table, slot mappings and mRoPE input
+together. The standalone `--batch` check compares output and persistent
+state against independent single-request calls and exercises graph replay.
+
+Benchmark both switches separately. Full-grid stages such as attention
+still process one tile at a time. A larger batch can have higher
+per-token latency than the existing batched operators.
 
 The [W8A8 optimizations](qwen4-w8a8.md) for the vocabulary projection
 and MoE also run when Mono64 is off. To isolate the cooperative kernel,

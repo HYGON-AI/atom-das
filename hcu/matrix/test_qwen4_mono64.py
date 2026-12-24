@@ -173,3 +173,90 @@ def test_qsa_page_limit(library, pages, eligible):
     result = dispatch._qsa(layer, ctx, torch.arange(4), library)
     assert (result is not None) == eligible
     assert md.for_tokens.called == eligible
+
+
+@pytest.mark.parametrize("batch", range(1, 6))
+def test_verify_shapes(batch):
+    from adapter.atom_adapter.qwen4_mono64.dispatch import target_batch
+
+    md = SimpleNamespace(
+        replayssm=True,
+        replayssm_cache_len=16,
+        replayssm_max_query_len=4,
+        num_spec_decodes=batch,
+        num_actual_tokens=4 * batch,
+        num_prefills=0,
+        num_decodes=0,
+        replayssm_fork_slots=None,
+        spec_state_indices_in_tensor=None,
+    )
+    assert target_batch(md, 4 * batch, True) == (batch if batch <= 4 else 0)
+    assert target_batch(md, 4 * batch, False) == (1 if batch == 1 else 0)
+    assert not target_batch(md, 4 * batch - 1, True)
+    md.ssm_checkpoints = {"write": True}
+    assert not target_batch(md, 4 * batch, True)
+
+
+@pytest.mark.parametrize("batch", range(1, 6))
+def test_draft_shapes(batch):
+    from adapter.atom_adapter.qwen4_mono64.dispatch import draft_batch
+
+    md = SimpleNamespace(block_tables=torch.empty(batch, 512))
+    ctx = SimpleNamespace(
+        attn_metadata=SimpleNamespace(qsa_metadata=md),
+        context=SimpleNamespace(is_prefill=False),
+    )
+    for rows in (batch, 4 * batch):
+        assert draft_batch(ctx, rows) == (batch if batch <= 4 else 0)
+    assert not draft_batch(ctx, 2 * batch)
+    ctx.context.is_prefill = True
+    assert not draft_batch(ctx, batch)
+    ctx.attn_metadata.qsa_metadata = None
+    assert not draft_batch(ctx, 4 * batch)
+
+
+def test_batch_rejects_prebuilt():
+    for backend in ("flydsl:unused", "unused.so"):
+        with pytest.raises(ValueError, match="FlyDSL JIT"):
+            runtime.Kernel(backend, batched=True)
+        with pytest.raises(ValueError, match="FlyDSL JIT"):
+            runtime.Kernel(backend, True, draft=True)
+
+
+def test_preload_batch_and_draft(monkeypatch):
+    from unittest.mock import call
+
+    from adapter.atom_adapter.qwen4_mono64 import dispatch
+
+    load = Mock()
+    monkeypatch.setattr(flydsl_runtime, "load", load)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class Target:
+        def __init__(self):
+            self.return_hc_state = True
+            self.config = SimpleNamespace(rms_norm_eps=1e-6, linear_conv_kernel_dim=4)
+            self.layers = [
+                SimpleNamespace(
+                    layer_type="full_attention", fused_hc=True, forward=Mock()
+                )
+            ]
+            self.hyper_connection_mixer = SimpleNamespace(apply_pending=Mock())
+
+    dispatch.install_target(Target, "flydsl", batched=True)
+    Target()
+    original = Mock()
+    layer = SimpleNamespace(
+        layer_type="full_attention", fused_hc=False, forward=original
+    )
+    dispatch.install_draft(layer)
+    assert load.call_args_list == [
+        call(None, True, 0),
+        call(None, True, 0, True, False),
+        call(None, True, 0, True, True),
+    ]
+    ctx = SimpleNamespace(attn_metadata=SimpleNamespace(qsa_metadata=None))
+    monkeypatch.setattr(dispatch, "get_forward_context", lambda: ctx)
+    args = (torch.arange(4), torch.empty(4, 8192), None)
+    assert layer.forward(*args) is original.return_value
+    original.assert_called_once_with(*args, None, None)
