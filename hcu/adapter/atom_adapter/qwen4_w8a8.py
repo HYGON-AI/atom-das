@@ -100,15 +100,22 @@ def _patch(module):
                 install_qsa(self.self_attn, prefill)
         if segments:
             install_layer(self, prefix.startswith("mtp."))
+        if draft and prefix.startswith("mtp."):
+            from .qwen4_mono64.dispatch import install_draft
+
+            install_draft(self)
 
     module.Qwen4ExpDecoderLayer.__init__ = init
     module.Qwen4ExpSparseMoeBlock = Experts
     library = _mono64_backend()
     mono64 = library and get_gfx() == "gfx938"
+    jit = mono64 and library == "flydsl"
+    batched = jit and os.getenv("ATOM_HCU_QWEN4_MONO64_BATCH") == "1"
+    draft = jit and os.getenv("ATOM_HCU_QWEN4_MONO64_DRAFT") == "1"
     if mono64:
         from .qwen4_mono64.dispatch import install_target
 
-        install_target(module.Qwen4ExpModel, library)
+        install_target(module.Qwen4ExpModel, library, batched=batched)
     cls = module.Qwen4ExpForConditionalGeneration
     if os.getenv("ATOM_HCU_QWEN4_FLYDSL_HEAD") == "1":
         from .qwen4_segments import install_head
@@ -128,7 +135,9 @@ def _patch(module):
     if segments:
         features.append("gfx938 FlyDSL segments")
     if mono64:
-        features.append("Mono64 target verification")
+        features.append("Mono64 target verification" + (" B1-4" if batched else ""))
+    if draft:
+        features.append("Mono64 MTP draft B1-4")
     if prefill is not None:
         features.append("prefill for FP8 QSA, GDN and W8A8 MoE")
     if hc4:

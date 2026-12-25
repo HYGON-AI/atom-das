@@ -23,10 +23,10 @@ def check(rc, name):
         raise RuntimeError(f"{name} failed with status {rc}")
 
 
-def pack_weights(weights, state):
+def pack_weights(weights, state, draft=False):
     """Map static BF16 weights to [wave, K step, lane, 8 BF16].
 
-    Keep raw weights for prefill and fallback. Runs once per target layer
+    Keep raw weights for prefill and fallback. Runs once per layer
     during eager warmup, never inside the captured verification graph.
     """
 
@@ -54,15 +54,18 @@ def pack_weights(weights, state):
             .permute(1, 3, 4, 0, 2, 5)
             .contiguous()
         )
-    result[8] = (
-        weights[8].view(128, 16, 8, 16, 4, 8).permute(0, 2, 3, 4, 1, 5).contiguous()
-    )
+    if not draft:
+        result[8] = (
+            weights[8].view(128, 16, 8, 16, 4, 8).permute(0, 2, 3, 4, 1, 5).contiguous()
+        )
     result[9] = rows(weights[9])
     return result, rows(state[0])
 
 
 @cache
-def load(directory, qsa, device):
+def load(directory, qsa, device, batched=False, draft=False):
+    if (batched and directory is not None) or (draft and not (batched and qsa)):
+        raise ValueError("batched Mono64 requires JIT and draft requires QSA")
     props = torch.cuda.get_device_properties(device)
     if (
         props.gcnArchName.split(":")[0] != "gfx938"
@@ -81,11 +84,13 @@ def load(directory, qsa, device):
     if not n.value:
         raise RuntimeError("cooperative launch unavailable")
     kind = "qsa" if qsa else "gdn"
+    if batched:
+        kind = "draft" if draft else kind + "_batch"
     module, fn = P(), P()
     if directory is None:
         from .flydsl_layer import generate
 
-        image = generate(qsa)
+        image = generate(qsa, batched, draft)
         check(
             hip.hipModuleLoadData(ct.byref(module), ct.c_char_p(image)),
             "hipModuleLoadData",
@@ -126,11 +131,13 @@ def load(directory, qsa, device):
     launch.argtypes = [P] + [ct.c_uint] * 7 + [P, ct.POINTER(P)]
 
     # Keep the module loaded for every graph that captured its function.
-    def bind(weights, state, io):
+    def bind(weights, state, io, rows=4, stride=0):
         # Keep arguments used together in 64-byte groups. The gfx938 compiler
         # otherwise keeps too many scalar loads live across QSA and spills.
         x, out, work = io
-        data = (ct.c_uint64 * 43)(
+        extra = (rows, stride) if batched else ()
+        argc = 43 + len(extra)
+        data = (ct.c_uint64 * argc)(
             *weights[:3],
             *weights[6:8],
             state[0],
@@ -141,8 +148,9 @@ def load(directory, qsa, device):
             out,
             *state[1:],
             *([0] * (26 - len(state))),
+            *extra,
         )
-        argv = (P * 43)(*(ct.addressof(data) + 8 * i for i in range(43)))
+        argv = (P * argc)(*(ct.addressof(data) + 8 * i for i in range(argc)))
 
         def run(stream):
             _ = module, data

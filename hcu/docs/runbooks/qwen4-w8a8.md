@@ -113,11 +113,15 @@ change BF16 rounding near ties. `AITER_GFX938_BF16_GEMM=0` disables
 this choice along with the local table. Leave `ATOM_HCU_QWEN4_FLYDSL_HEAD`
 unset to measure this route.
 
-## gfx938 single-request segments
+## gfx938 Mono64 and single-request segments
 
 Set `ATOM_HCU_QWEN4_MONO64=1` for one cooperative kernel per target layer
 during single-request MTP3 verification. The worker builds or loads the
-FlyDSL kernels at startup. See the [Mono64 guide](qwen4-mono64.md) for
+FlyDSL kernels at startup. With this JIT path, independently enable
+`ATOM_HCU_QWEN4_MONO64_BATCH=1` for two to four verification requests and
+`ATOM_HCU_QWEN4_MONO64_DRAFT=1` for one to four MTP draft requests.
+Measure each setting at the intended concurrency, especially with four
+requests. See the [Mono64 guide](qwen4-mono64.md) for
 requirements, cache settings and verification. Mono64 is off by default.
 
 Keep the three decode options above enabled for the FP8 KV baseline.

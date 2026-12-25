@@ -13,12 +13,14 @@ from safetensors import safe_open
 from adapter.atom_adapter.qwen4_mono64.runtime import B, F, U, Kernel
 
 
-def load(path, layer):
+def load(path, layer, draft=False):
     p = Path(path)
     index = json.loads((p / "model.safetensors.index.json").read_text())["weight_map"]
 
     def read(name):
-        key = f"model.language_model.layers.{layer}." + name
+        key = (
+            "mtp.layers.0." if draft else f"model.language_model.layers.{layer}."
+        ) + name
         with safe_open(p / index[key], framework="pt", device="cpu") as f:
             return f.get_tensor(key).cuda()
 
@@ -50,7 +52,7 @@ def load(path, layer):
         full = torch.cat([main, last[None]])
         return full.squeeze(-1) if scale else full
 
-    qsa = layer % 4 == 3
+    qsa = draft or layer % 4 == 3
 
     def q(k):
         return read("self_attn." + k)
@@ -90,6 +92,8 @@ def load(path, layer):
             angle.cos(),
             angle.sin(),
         ]
+        if draft:
+            w.append(q("o_proj.weight_scale").flatten())
         return w, d
     d = [
         torch.cat([g("in_proj_" + k + ".weight") for k in ("b", "a")]),
@@ -190,7 +194,11 @@ def reference(x, w, d, c):
 
 
 def finish(x, w, inj, core, trace, router_logits=None):
-    attn = b(core @ w[8].float().T)
+    if w[8].dtype == torch.int8:
+        cq, cs = quant(core)
+        attn = b((cq @ w[8].float().T) * cs * w[14])
+    else:
+        attn = b(core @ w[8].float().T)
     h1 = b(x.float().view(4, 4, -1) + inj[:, :, None] * attn[:, None, :])
     m, gate = mix(h1, w[3:])
     logits = b(m @ w[9].float().T)
@@ -252,9 +260,9 @@ def rel(x, y):
     return ((x - y).norm() / y.norm().clamp_min(1.0e-15)).item()
 
 
-def qsa_inputs(past):
+def qsa_inputs(past, min_pages=512):
     device = "cuda"
-    pages = max(512, (past + 19) // 16)
+    pages = max(min_pages, (past + 19) // 16)
     table = torch.randperm(pages, device=device, dtype=U)[None, :]
     p = torch.arange(past, past + 4, device=device)
     slots = table[0, p // 16].long() * 16 + p % 16
@@ -302,6 +310,9 @@ def qref(x, w, d, cache):
     key = rotate(key.reshape(4, 2, 256), d[2], pos.T)
     value = value.reshape(4, 2, 256)
     for vals, dst, sc in [(key, k, ks), (value, v, vs)]:
+        if dst.dtype == B:
+            dst.view(-1, 2, 256)[slots] = vals.to(B)
+            continue
         peak = vals.abs().amax(-1).clamp_min(1e-12)
         sc.view(-1, 2)[slots] = peak / 448
         data = (vals * (448 / peak)[..., None]).clamp(-448, 448).to(dst.dtype)
@@ -327,6 +338,8 @@ def qref(x, w, d, cache):
         addr = table[0, tids // 16] * 16 + tids % 16
 
         def read(t, scale):
+            if t.dtype == B:
+                return t.float().view(-1, 2, 256)[addr].transpose(0, 1)
             return (
                 t.float().view(-1, 2, 256)[addr] * scale.view(-1, 2)[addr, :, None]
             ).transpose(0, 1)
@@ -488,6 +501,143 @@ def check_qsa(op, w, d, x, out, buf):
     return run, out, buf
 
 
+def batched_inputs(batch, qsa, scale, rows):
+    if not qsa:
+        c = [torch.cat(ts) for ts in zip(*(cache_inputs() for _ in range(batch)))]
+        c[5] = torch.arange(1, 2 * batch, 2, device="cuda", dtype=U)
+        c[6] = torch.arange(1, batch + 1, device="cuda", dtype=U)
+        c[7][1::2] = torch.arange(batch, device="cuda", dtype=U) * 4
+        return c
+    requests = []
+    # The four-request fixture mixes short rows with a history above the
+    # 512-page ranking boundary. All requests have the same table stride.
+    for i, past in enumerate((15, 50, 2095, 8207)[:batch]):
+        c = qsa_inputs(past, 514 if batch == 4 else 512)
+        pages = c[0].size(0)
+        c[7] += i * pages
+        c[8] += i * pages * 16
+        c[9][c[9] >= 0] += i * pages * 4
+        requests.append(c)
+    cache = [torch.cat(ts) for ts in zip(*(c[:8] for c in requests))]
+    for i in range(8, 12):
+        cache.append(torch.cat([c[i][..., :rows] for c in requests], -1))
+    if scale is not None:
+        for i in (3, 4):
+            cache[i] = (cache[i].float() * 0.01).to(B)
+        cache[5] = cache[6] = scale
+    return cache
+
+
+def check_shared_routes(op, w, d, x, cache, buf):
+    # A padded GDN slot has zero attention output. Equal residual streams
+    # then give every token exactly the same eight routed experts. Change
+    # the inputs on graph replay to catch stale expert lists in either
+    # direction, including a return to the highly overlapping case.
+    slots = cache[5].clone()
+    cache[5].fill_(-1)
+    out = torch.empty_like(x)
+    ref = torch.empty_like(x)
+    tile = op.workspace(4)
+    first = x[:1].clone()
+    original = x.clone()
+    run = op.bind(w, d, cache, x, out, buf)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for shared in (True, False, True):
+        x.copy_(first.expand_as(x) if shared else original)
+        for i in range(x.size(0) // 4):
+            single = [*cache[:5], cache[5][i : i + 1], cache[6][i : i + 1], cache[7]]
+            sl = slice(i * 4, i * 4 + 4)
+            op.bind(w, d, single, x[sl], ref[sl], buf[:tile])()
+        out.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(out, ref)
+        ids = torch.cat([views(part)["ids"] for part in buf.split(tile)])
+        distinct = ids.unique().numel()
+        assert distinct == 9 if shared else distinct > 9
+        print("batch", x.size(0) // 4, "active experts", distinct, "graph match")
+
+    # Reuse the graph with live and padded slots interleaved. A whole
+    # head now belongs to one CTA, including both halves of its replay
+    # history. Exercise the transition from appending to flushing it.
+    x.copy_(original)
+    cache[5].copy_(slots.flip(0))
+    cache[5][1] = -1
+    for length in (8, 9, 12):
+        cache[7][1::2] = length
+        expected = [t.clone() for t in cache]
+        for i in range(slots.numel()):
+            req = slice(i, i + 1)
+            single = [*expected[:5], expected[5][req], expected[6][req], expected[7]]
+            sl = slice(i * 4, i * 4 + 4)
+            op.bind(w, d, single, x[sl], ref[sl], buf[:tile])()
+        graph.replay()
+        assert torch.equal(out, ref)
+        for got, want in zip(cache, expected):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        print("batch", slots.numel(), "mixed slots", length, "graph match")
+
+
+def check_batch(path, layer, draft):
+    qsa = draft or layer % 4 == 3
+    op = Kernel("flydsl", qsa, batched=True, draft=draft)
+    w, d = load(path, layer, draft)
+    scale = w.pop() if draft else None
+    print("Draft" if draft else layer, op.batch_resources)
+    for rows in (4, 1) if draft else (4,):
+        for batch in range(1 if draft else 2, 5):
+            tokens = rows * batch
+            x = torch.randn(tokens, 8192, device="cuda", dtype=B) * 0.03
+            out, ref = torch.empty_like(x), torch.empty_like(x)
+            c = batched_inputs(batch, qsa, scale, rows)
+            expected = [v.clone() for v in c]
+            buf = torch.empty(op.workspace(tokens), device="cuda", dtype=torch.uint8)
+            tile = buf[: op.workspace(4)]
+            for i in range(batch):
+                req = slice(i, i + 1)
+                sl = slice(i * rows, (i + 1) * rows)
+                if qsa:
+                    single = [
+                        *expected[:7],
+                        expected[7][req],
+                        *[v[..., sl] for v in expected[8:]],
+                    ]
+                else:
+                    single = [
+                        *expected[:5],
+                        expected[5][req],
+                        expected[6][req],
+                        expected[7],
+                    ]
+                if draft and rows == 4 and batch == 1:
+                    saved = [v.clone() for v in single]
+                op.bind(w, d, single, x[sl], ref[sl], tile)()
+            run = op.bind(w, d, c, x, out, buf)
+            replay_check(run, out, c)
+            run()
+            assert torch.equal(out, ref)
+            for got, want in zip(c, expected):
+                assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+            if draft and rows == 4 and batch == 1:
+                (want, trace), _ = qref(x, w + [scale], d, saved)
+                fields = views(tile)
+                assert rel(fields["core"], trace["core"]) < 0.01
+                assert rel(fields["logits"], trace["logits"]) < 0.02
+                assert rel(out, want) < 0.025
+                for j in range(5):
+                    slots = c[9] if j == 1 else c[8]
+                    slots = slots[slots >= 0]
+                    assert (
+                        rel(c[j].flatten(0, 1)[slots], saved[j].flatten(0, 1)[slots])
+                        < 0.01
+                    )
+                print("draft PyTorch relative error", rel(out, want))
+            print("batch", batch, "rows per request", rows, "match")
+            if not qsa and batch >= 3:
+                check_shared_routes(op, w, d, x, c, buf)
+
+
 def main():
     arg = argparse.ArgumentParser()
     arg.add_argument("model")
@@ -498,7 +648,19 @@ def main():
         help="FlyDSL JIT (default), flydsl:<directory> or a HIP library",
     )
     arg.add_argument("--layer", type=int, default=0)
+    arg.add_argument(
+        "--batch",
+        action="store_true",
+        help="check batched JIT verification and Draft with real weights",
+    )
     a = arg.parse_args()
+    if a.batch:
+        if a.library != "flydsl":
+            arg.error("--batch requires FlyDSL JIT")
+        for layer, draft in ((0, False), (3, False), (0, True)):
+            torch.manual_seed(47)
+            check_batch(a.model, layer, draft)
+        return
     torch.manual_seed(47)
     op = Kernel(a.library, a.layer % 4 == 3)
     print(op.resources)

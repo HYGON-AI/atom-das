@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host interface to the fixed-shape cooperative HIP kernel."""
+"""Host interface to the cooperative Mono64 kernels."""
 
 import ctypes as ct
 import torch
@@ -47,7 +47,11 @@ def pointers(tensors, spec, extra=()):
 class Kernel:
     """One kernel per layer. Keep the source weights immutable for its lifetime."""
 
-    def __init__(self, library, qsa=False):
+    def __init__(self, library, qsa=False, *, batched=False, draft=False):
+        if (batched or draft) and library != "flydsl":
+            raise ValueError("batch and draft require FlyDSL JIT")
+        self.draft = draft
+        self.batch_fly = None
         self.qsa = qsa
         self.max_pages = max_qsa_pages(library)
         self.device = torch.cuda.current_device()
@@ -58,7 +62,14 @@ class Kernel:
             self.pack_weights = pack_weights
             self.packed = None
             directory = None if library == "flydsl" else str(library)[7:]
-            self.resources, self.fly = load(directory, qsa, self.device)
+            if batched or draft:
+                self.batch_resources, self.batch_fly = load(
+                    None, qsa, self.device, True, draft
+                )
+            if draft:
+                self.resources = self.batch_resources
+            else:
+                self.resources, self.fly = load(directory, qsa, self.device)
             return
         self.lib = ct.CDLL(library)
         self.launch = self.lib.qsa_launch if qsa else self.lib.launch
@@ -73,15 +84,33 @@ class Kernel:
             zip(("blocks_per_cu", "lds", "registers", "private", "workspace"), attrs)
         )
 
+    def workspace(self, rows):
+        return self.resources["workspace"] * ((rows + 3) // 4)
+
     def bind(self, weights, d, cache, x, out, work):
         n = cache[0].size(0)
         if not n or self.device != torch.cuda.current_device():
             raise ValueError("invalid slot count or device")
-        if self.qsa:
-            a = pointers(
-                weights, WEIGHTS[:6] + [(INT8, 9216, 2048), (F, 9216)] + WEIGHTS[8:]
+        rows = x.size(0)
+        batch = cache[7].size(0) if self.qsa else cache[5].size(0)
+        if not 1 <= batch <= 4 or (
+            rows != 4 * batch and not (self.draft and rows == batch)
+        ):
+            raise ValueError(
+                "expected four verification rows or one draft row per request"
             )
-            b = qsa_pointers(d, cache, self.max_pages)
+        tiled = self.draft or batch != 1
+        if tiled and self.batch_fly is None:
+            raise ValueError("batch and draft require a batched kernel")
+        stride = 0
+        if self.qsa:
+            spec = WEIGHTS[:6] + [(INT8, 9216, 2048), (F, 9216)] + WEIGHTS[8:]
+            if self.draft:
+                spec[8] = (INT8, 2048, 4096)
+                if rows == batch:
+                    stride = cache[7].size(1)
+            a = pointers(weights, spec)
+            b = qsa_pointers(d, cache, self.max_pages, rows, self.draft)
         else:
             spec = [
                 (B, n, 6, 8192),
@@ -89,15 +118,15 @@ class Kernel:
                 (B, n, 32, 16, 128),
                 (B, n, 32, 16, 128),
                 (F, n, 32, 16),
-                (U, 1),
-                (U, 1),
+                (U, batch),
+                (U, batch),
                 (U, n),
             ]
             a = pointers(weights, WEIGHTS)
             b = pointers([*d, *cache], DELTA + spec, (n,))
         c = pointers(
             (x, out, work),
-            [(B, 4, 8192), (B, 4, 8192), (torch.uint8, self.resources["workspace"])],
+            [(B, rows, 8192), (B, rows, 8192), (torch.uint8, self.workspace(rows))],
         )
         if (
             work.data_ptr() % 16
@@ -111,11 +140,12 @@ class Kernel:
             raise ValueError("use aligned scratch and separate outputs")
         # Hold references until the asynchronous call is enqueued. As with
         # torch ops, callers own stream ordering for cross-stream inputs.
-        if self.fly:
+        launch = self.batch_fly if tiled else self.fly
+        if launch:
             if self.packed is None:
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("warm up Mono64 before graph capture")
-                self.packed = self.pack_weights(weights, d)
+                self.packed = self.pack_weights(weights, d, self.draft)
                 self.sources = tuple(weights[i] for i in self.packed[0]) + (d[0],)
             packed, aux = self.packed
             original = tuple(a[i] for i in packed) + (b[0],)
@@ -126,7 +156,7 @@ class Kernel:
             b[0] = aux.data_ptr()
         refs = (self, weights, d, cache, x, out, work)
 
-        fly = self.fly(a, b, c) if self.fly else None
+        fly = launch(a, b, c, rows, stride) if launch else None
 
         def run():
             stream = ct.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
@@ -141,20 +171,20 @@ class Kernel:
         return run
 
 
-def qsa_pointers(d, cache, max_pages=SHORT_PAGES):
+def qsa_pointers(d, cache, max_pages=SHORT_PAGES, tokens=4, draft=False):
     raw, keys, axes, k, v, ks, vs, table, slots, cslots, logical, pos = cache
     pages = raw.size(0)
-    size = table.numel()
+    batch, size = table.shape
     cos, sin = d[-2:]
     L = torch.int64
-    E = torch.float8_e4m3fn
+    E = B if draft else torch.float8_e4m3fn
     if (
         not 1 <= size <= max_pages
         or not 1 <= pages <= 200000
         or cos.dtype not in (B, F)
         or pos.dtype not in (U, L)
         or pos.ndim != 2
-        or pos.shape != (3, 4)
+        or pos.shape != (3, tokens)
         or not pos.is_cuda
         or pos.device.index != torch.cuda.current_device()
     ):
@@ -178,16 +208,19 @@ def qsa_pointers(d, cache, max_pages=SHORT_PAGES):
         (E, pages, 16, 2, 256),
         (F, pages, 16, 2),
         (F, pages, 16, 2),
-        (U, 1, size),
-        (L, 4),
-        (L, 4),
-        (L, 4),
+        (U, batch, size),
+        (L, tokens),
+        (L, tokens),
+        (L, tokens),
     ]
+    if draft:
+        # BF16 KV has no scales. Reuse the K scale argument for INT8 O.
+        spec[12] = spec[13] = (F, 2048)
     tensors = [*d, *cache[:-1]]
     if axes is None:
         # Text-only servers derive the first pool position from logical IDs.
         tensors[9] = logical
-        spec[9] = (L, 4)
+        spec[9] = (L, tokens)
     args = pointers(
         tensors,
         spec,
